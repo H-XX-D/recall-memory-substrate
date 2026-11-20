@@ -19,14 +19,19 @@ function write(
   return cell;
 }
 
-// A hard contradiction: an active cell by a critic pointing contradicts -> target.
+// An explicit checked verification by a critic pointing contradicts -> target.
 function contradict(store: SqliteStore, targetKey: string, key: string): void {
   store.put(
     buildCell(
-      { kind: "obs", title: key, body: "b", confidence: 0.8, owner: "critic", edges: [{ relation: "contradicts", target: targetKey }] },
+      { kind: "ver", title: key, body: "b", confidence: 0.8, owner: "critic", verification: "checked", edges: [{ relation: "contradicts", target: targetKey }] },
       { key },
     ),
   );
+}
+
+function verify(store: SqliteStore, targetKey: string): void {
+  store.put(buildCell({ kind: "ver", title: `Verified ${targetKey}`, body: "Recorded check", confidence: 0.8,
+    owner: "auditor", verification: "tested", edges: [{ relation: "supports", target: targetKey }] }, { key: `proof-${targetKey}` }));
 }
 
 test("actorCalibrationFactor is neutral (1) below 3 resolved outcomes", () => {
@@ -37,11 +42,12 @@ test("actorCalibrationFactor is neutral (1) below 3 resolved outcomes", () => {
   store.close();
 });
 
-test("all-survived history still carries the Brier penalty for hedged confidence", () => {
+test("verified positive outcomes carry the Brier penalty for hedged confidence", () => {
   const store = new SqliteStore(":memory:");
   write(store, "alice", "a1", 0.9);
   write(store, "alice", "a2", 0.9);
   write(store, "alice", "a3", 0.9);
+  for (const key of ["a1", "a2", "a3"]) verify(store, key);
   // brier = mean((0.9 - 1)^2) = 0.01 -> factor 0.99
   assert.ok(Math.abs(actorCalibrationFactor(store, "alice") - 0.99) < 1e-9);
   store.close();
@@ -60,12 +66,12 @@ test("a confident writer who is repeatedly contradicted floors at 0.5", () => {
   store.close();
 });
 
-test("a superseded write counts as contradicted", () => {
+test("supersession alone leaves a write's correctness unresolved", () => {
   const store = new SqliteStore(":memory:");
   write(store, "carol", "c1", 1, { status: "superseded" });
   write(store, "carol", "c2", 1, { status: "superseded" });
   write(store, "carol", "c3", 1, { status: "superseded" });
-  assert.equal(actorCalibrationFactor(store, "carol"), 0.5);
+  assert.equal(actorCalibrationFactor(store, "carol"), 1);
   store.close();
 });
 
@@ -74,13 +80,14 @@ test("a soft concerns edge does NOT flip the outcome to contradicted", () => {
   write(store, "dana", "d1", 0.9);
   write(store, "dana", "d2", 0.9);
   write(store, "dana", "d3", 0.9);
+  for (const key of ["d1", "d2", "d3"]) verify(store, key);
   store.put(
     buildCell(
       { kind: "obs", title: "concern", body: "b", confidence: 0.8, owner: "critic", edges: [{ relation: "concerns", target: "d1" }] },
       { key: "cc1" },
     ),
   );
-  // still all survived -> 0.99, not the contradicted floor
+  // The verified positive outcomes remain resolved despite a soft concern.
   assert.ok(Math.abs(actorCalibrationFactor(store, "dana") - 0.99) < 1e-9);
   store.close();
 });
@@ -90,6 +97,7 @@ test("outcomes are scoped to the actor and exclude the cell being written", () =
   write(store, "erin", "e1", 0.9);
   write(store, "erin", "e2", 0.9);
   write(store, "erin", "e3", 0.9);
+  for (const key of ["e1", "e2", "e3"]) verify(store, key);
   write(store, "someone-else", "z1", 0.1); // different actor, ignored
   const scoped = actorOutcomes(store, "erin");
   assert.equal(scoped.length, 3);

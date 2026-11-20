@@ -2,12 +2,10 @@
 // health engine. The legacy version scanned payload evidence refs; in MAL,
 // edges are the single source of truth, so BeliefPressure reads INCOMING
 // links via store.neighbors(belief.key), filtered to active sources with
-// relation supports/contradicts/concerns. Pure over the first 1000 active
-// cells; analyzeMemory takes no store mutation.
+// relation supports/contradicts/concerns. Graph health examines all active
+// cells; per-task health uses the smaller selected context. Both are read-only.
 import { stableJson } from "./derivation.js";
 import type { Cell, Origin, Provenance, Store, StoreStats, WriteProposal } from "./types.js";
-
-const ANALYZED_POOL_CAP = 1000;
 
 // Local clamp helper, matching the probability() pattern in programs.ts
 // (~line 616): Math.max(0, Math.min(1, value)).
@@ -69,9 +67,11 @@ export interface ContradictionFinding {
 }
 
 export interface DanglingEdgeReport {
+  /** Legacy name: unresolved targets include missing IDs and ambiguous handles. */
   total: number;
   byRelation: Record<string, number>;
-  worst: { source: string; relation: string; target: string }[];
+  byReason: { missing: number; ambiguous: number };
+  worst: { source: string; relation: string; target: string; reason: "missing" | "ambiguous" }[];
 }
 
 export interface ProvenanceHealth {
@@ -96,6 +96,7 @@ export interface MemoryHealthReport {
   provenance: ProvenanceHealth;
   beliefs: BeliefPressure[];
   stale: StaleFinding[];
+  /** Legacy collection name: contains both contradicts and concerns; inspect relation. */
   contradictions: ContradictionFinding[];
   dangling: DanglingEdgeReport;
   criticalWarnings: CriticalWarning[];
@@ -257,19 +258,27 @@ function contradictionFindings(pool: Cell[], byKey: Map<string, Cell>): Contradi
 
 function danglingEdgeReport(pool: Cell[], store: Store): DanglingEdgeReport {
   const byRelation: Record<string, number> = {};
-  const worst: { source: string; relation: string; target: string }[] = [];
+  const byReason = { missing: 0, ambiguous: 0 };
+  const worst: DanglingEdgeReport["worst"] = [];
   let total = 0;
   for (const cell of pool) {
     for (const edge of cell.edgesOut) {
-      if (store.get(edge.target) || store.getByHandle(edge.target)) continue;
+      let reason: "missing" | "ambiguous" = "missing";
+      try {
+        if (store.get(edge.target) || store.getByHandle(edge.target)) continue;
+      } catch (error) {
+        if (!(error instanceof Error) || error.name !== "AmbiguousHandleError") throw error;
+        reason = "ambiguous";
+      }
       total += 1;
       byRelation[edge.relation] = (byRelation[edge.relation] ?? 0) + 1;
+      byReason[reason] += 1;
       if (worst.length < 10) {
-        worst.push({ source: cell.key, relation: edge.relation, target: edge.target });
+        worst.push({ source: cell.key, relation: edge.relation, target: edge.target, reason });
       }
     }
   }
-  return { total, byRelation, worst };
+  return { total, byRelation, byReason, worst };
 }
 
 // --- ProvenanceHealth ---
@@ -360,20 +369,30 @@ function criticalWarnings(
 
 // --- nextActions ---
 
+/** Authored contradiction claims and operational concerns require different review. */
+export function challengeReviewActions(findings: readonly ContradictionFinding[], scope?: "context"): string[] {
+  const actions: string[] = [];
+  for (const relation of ["contradicts", "concerns"] as const) {
+    // Keep the caller's order: task health puts lexical entry records before
+    // incidental graph neighbors, which may have higher global severity.
+    const related = findings.filter(finding => finding.relation === relation);
+    const first = related[0];
+    if (!first) continue;
+    const label = relation === "contradicts" ? "authored contradiction(s)" : "concern(s)";
+    actions.push(
+      `Review ${related.length} ${label}${scope === "context" ? " in this context" : ""}, starting with ${first.sourceTitle} (${first.sourceKey}) ${relation} ${first.targetTitle} (${first.targetKey}).`,
+    );
+  }
+  return actions;
+}
+
 function nextActions(
   beliefs: BeliefPressure[],
   stale: StaleFinding[],
   contradictions: ContradictionFinding[],
   dangling: DanglingEdgeReport,
 ): string[] {
-  const actions: string[] = [];
-
-  if (contradictions.length > 0) {
-    const worst = contradictions[0]!;
-    actions.push(
-      `Review ${contradictions.length} contradiction(s), starting with ${worst.sourceTitle} (${worst.sourceKey}) vs ${worst.targetTitle} (${worst.targetKey}).`,
-    );
-  }
+  const actions = challengeReviewActions(contradictions);
 
   if (stale.length > 0) {
     const worst = stale[0]!;
@@ -390,11 +409,11 @@ function nextActions(
   }
 
   if (dangling.total > 0) {
-    actions.push(`Prune ${dangling.total} dangling edge(s) whose targets no longer resolve to a cell.`);
+    actions.push(`Resolve ${dangling.total} unresolved edge(s): inspect the source evidence and disambiguate targets before repairing or removing relationships.`);
   }
 
   if (actions.length === 0) {
-    actions.push("No memory pressure detected: beliefs, staleness, contradictions, and edges are all healthy.");
+    actions.push("No memory pressure detected by this analysis of active cells and authored relationships.");
   }
 
   return actions;
@@ -402,8 +421,36 @@ function nextActions(
 
 // --- analyzeMemory ---
 
+/** Context health must inspect the actual selected cells, not the first 1000
+ * rows of a graph-wide report. Incident evidence still uses the full store. */
+export function analyzeContext(
+  store: Store,
+  keys: ReadonlySet<string>,
+  now: Date = new Date(),
+): Pick<MemoryHealthReport, "beliefs" | "stale" | "contradictions"> {
+  const pool = [...keys].map(key => store.get(key))
+    .filter((cell): cell is Cell => cell !== undefined && cell.status === "active");
+  const incident = new Map(pool.map(cell => [cell.key, cell]));
+  for (const cell of pool) {
+    for (const link of store.neighbors(cell.key)) {
+      if (link.cell.status === "active" && (link.edge.relation === "contradicts" || link.edge.relation === "concerns")) {
+        incident.set(link.cell.key, link.cell);
+      }
+    }
+  }
+  return {
+    beliefs: pool.filter(cell => cell.kind === "bel").map(cell => beliefPressure(store, cell))
+      .sort((a, b) => b.planningPressure - a.planningPressure),
+    stale: pool.map(cell => staleFinding(cell, now))
+      .filter((finding): finding is StaleFinding => finding !== undefined)
+      .sort((a, b) => b.severity - a.severity),
+    contradictions: contradictionFindings([...incident.values()], incident)
+      .filter(finding => keys.has(finding.sourceKey) || keys.has(finding.targetKey)),
+  };
+}
+
 export function analyzeMemory(store: Store, now: Date = new Date()): MemoryHealthReport {
-  const pool = store.active().slice(0, ANALYZED_POOL_CAP);
+  const pool = store.active();
   const byKey = new Map<string, Cell>();
   for (const cell of pool) byKey.set(cell.key, cell);
 
@@ -453,7 +500,7 @@ export function memoryHealthToProposal(
     beliefs: report.beliefs.slice(0, 8),
     stale: report.stale.slice(0, 8),
     contradictions: report.contradictions.slice(0, 8),
-    dangling: { total: report.dangling.total, byRelation: report.dangling.byRelation, worst: report.dangling.worst.slice(0, 8) },
+    dangling: { ...report.dangling, worst: report.dangling.worst.slice(0, 8) },
     criticalWarnings: report.criticalWarnings.slice(0, 8),
     nextActions: report.nextActions.slice(0, 8),
   });

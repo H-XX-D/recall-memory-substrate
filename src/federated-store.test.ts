@@ -35,6 +35,34 @@ test("federated search and lookup return graph-prefixed cells", () => {
   }
 });
 
+test("federated search preserves distinct-term coverage across member stores", () => {
+  const home = new SqliteStore(":memory:");
+  const project = new SqliteStore(":memory:");
+  home.put(
+    buildCell(
+      { kind: "obs", title: "review benchmark", body: "performance score", confidence: 0.7 },
+      { key: "aaaa" },
+    ),
+  );
+  project.put(
+    buildCell(
+      { kind: "obs", title: "review relevance leak", body: "unrelated information passes selection", confidence: 0.9 },
+      { key: "bbbb" },
+    ),
+  );
+
+  const fed = new FederatedReadStore([
+    { graph: "home", store: home, ownsStore: true },
+    { graph: "proj", store: project, ownsStore: true },
+  ]);
+  try {
+    const hits = fed.search("review unrelated information", { limit: 10, minimumShouldMatch: 2 });
+    assert.deepEqual(hits.map((hit) => hit.cell.key), ["proj:bbbb"]);
+  } finally {
+    fed.close();
+  }
+});
+
 test("federated neighbors prefix incident edges and connected cells", () => {
   const store = new SqliteStore(":memory:");
   store.put(

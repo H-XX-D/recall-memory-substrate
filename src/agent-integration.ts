@@ -49,7 +49,7 @@ export function recallDirectiveBlock(options: DirectiveOptions = {}): string {
     `- Write back: ${writeBack}.`,
     "- Corrections supersede: find the prior cell and write the new one with an `edges` entry whose relation is `supersedes` and target is the prior cell ID.",
     "- Never store secrets in normal memory; use the encrypted secret side store only.",
-    "- The CLI routes by registered cwd; MCP chooses its database when the server starts, so do not pass undeclared per-tool routing fields.",
+    "- The CLI routes by registered cwd. When MCP advertises recall_graphs and graph, discover the cwd route and pass graph on reads/writes; project is metadata, not routing. Older servers require the routed CLI until reconnected.",
     RECALL_BLOCK_END,
     "",
   ].join("\n");
@@ -87,13 +87,14 @@ export function recallSlashPrompt(): string {
     "Use the installed `recall` skill and Recall MCP tools as the durable memory layer for this request before relying on recollection.",
     "Treat `$ARGUMENTS` as the task when supplied; otherwise infer the task from the current user request.",
     "",
-    "Start by calling `recall_compile` with the concrete task and `words: 900`.",
+    "When `recall_graphs` is available, discover the working directory's recommended graph and pass its `graph` selector on reads and writes. Otherwise use the CLI in the registered working directory for project routing.",
+    "Call `recall_compile` with the concrete task and `words: 900` in the selected graph.",
     "",
     "Use returned cell IDs as evidence handles and expand only what matters with `recall_cell` using `idOrAddress`.",
     "Treat those IDs as graph entry points: follow relevant supersedes, depends_on, contradicts, concerns, supports, and derived_from relationships before acting on a load-bearing claim.",
     "Write durable outcomes back through `recall_write`, whose required fields are `kind`, `title`, `body`, and `confidence`.",
     "If new information corrects an older cell, write it with `edges: [{ relation: \"supersedes\", target: \"<prior-cell-id>\" }]`.",
-    "Use the `recall` CLI only if the MCP tools are unavailable.",
+    "Use the `recall` CLI if MCP is unavailable or its running server cannot select the intended graph.",
     "",
   ].join("\n");
 }

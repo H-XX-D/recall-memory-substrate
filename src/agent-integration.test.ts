@@ -71,7 +71,7 @@ test("buildPromptContextPush compiles store-backed context for an agent prompt",
   const review = buildCell(
     {
       kind: "obs",
-      title: "watchdog stale note",
+      title: "watchdog review note",
       body: "Needs verification.",
       confidence: 0.6,
       flags: { requiresReview: true },
@@ -80,7 +80,7 @@ test("buildPromptContextPush compiles store-backed context for an agent prompt",
   );
   store.put(review);
 
-  const push = buildPromptContextPush(store, "watchdog integration", { limit: 5 });
+  const push = buildPromptContextPush(store, "watchdog integration verification", { limit: 5 });
   assert.equal(push.packet.expansionHandles.includes("dec1"), true);
   assert.equal(push.packet.expansionHandles.includes("obs1"), true);
   assert.equal(push.expansionRequired, true);

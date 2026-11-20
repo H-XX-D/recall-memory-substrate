@@ -948,6 +948,9 @@ test("a content-duplicate that also carries supersedesTags leaves the priors act
       { ref: "dup-1", source: "mem0", title: "Prior Fact", body: "Prior fact body.", supersedesTags: ["PRIOR"] },
       now,
     );
+    const preview = importItems(store, "mem0", [dup], { apply: false, now });
+    assert.equal(preview.items[0]?.action, "skip");
+    assert.equal(preview.superseded, 0);
     const result = importItems(store, "mem0", [dup], { apply: true, now });
     assert.equal(result.items[0]?.action, "skip");
     assert.equal(result.items[0]?.reason, `content-duplicate of ${priorKey}`);

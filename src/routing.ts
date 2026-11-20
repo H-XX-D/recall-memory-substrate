@@ -289,7 +289,7 @@ function slugOwnedByDifferentRoot(db: DatabaseSync, slug: string, rootPath: stri
   return row !== undefined && canonicalPath(row.root_path) !== rootPath;
 }
 
-function findProjectForCwd(cwd: string, projects: ProjectRecord[]): ProjectRecord | undefined {
+export function findProjectForCwd(cwd: string, projects: ProjectRecord[]): ProjectRecord | undefined {
   const byRoot = new Map(projects.map((project) => [canonicalPath(project.rootPath), project]));
   let dir = canonicalPath(cwd);
   for (;;) {

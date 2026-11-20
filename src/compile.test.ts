@@ -16,6 +16,87 @@ test("compile ranks a matching cell and excludes a non-matching one", () => {
   store.close();
 });
 
+test("compile rejects common-token red herrings before they can seed graph expansion", () => {
+  const store = new SqliteStore(":memory:");
+  store.put(buildCell({ kind: "ver", title: "Windows CI ready for review", body: "all jobs green", confidence: 0.8 }, { key: "noise" }));
+  store.put(buildCell({
+    kind: "obs",
+    title: "Prompt review admits unrelated information",
+    body: "mini-index selection is wrong",
+    confidence: 0.8,
+  }, { key: "relevant" }));
+  store.put(buildCell({
+    kind: "tsk",
+    title: "Unrelated downstream attachment",
+    body: "must not walk from noise",
+    confidence: 0.8,
+    edges: [{ relation: "depends_on", target: "noise" }],
+  }, { key: "downstream" }));
+
+  const packet = compileContext(
+    store,
+    "review the review what wrong seems like a fuck ton of unrelated information is getting thru",
+  );
+  assert.ok(packet.relevantMemory.some((line) => /\[obs:relevant\]/.test(line)));
+  assert.ok(!packet.relevantMemory.some((line) => /\[ver:noise\]/.test(line)));
+  assert.ok(!packet.expansionHandles.includes("noise"));
+  assert.ok(!packet.expansionHandles.includes("downstream"));
+  assert.ok(packet.compilerState.some((line) => /query_terms=2; minimum_should_match=2/.test(line)));
+  store.close();
+});
+
+test("compile returns a loud miss for a generic score request instead of benchmark noise", () => {
+  const store = new SqliteStore(":memory:");
+  store.put(buildCell({ kind: "ver", title: "Harness reached a 10 percent rough pass", body: "benchmark result", confidence: 0.8 }, { key: "noise" }));
+  const packet = compileContext(store, "make it 10/10");
+  assert.deepEqual(packet.relevantMemory, []);
+  assert.deepEqual(packet.expansionHandles, []);
+  store.close();
+});
+
+test("compile returns a loud miss when generic procedural terms overlap unrelated cells", () => {
+  const store = new SqliteStore(":memory:");
+  store.put(buildCell({
+    kind: "ver",
+    title: "Gate fix closes injection-suite finding",
+    body: "test output is resistant again",
+    confidence: 0.8,
+  }, { key: "gate" }));
+  store.put(buildCell({
+    kind: "ver",
+    title: "Windows CI is green",
+    body: "test jobs completed with clean output",
+    confidence: 0.8,
+  }, { key: "ci" }));
+
+  const packet = compileContext(store, "test it out");
+  assert.deepEqual(packet.relevantMemory, []);
+  assert.deepEqual(packet.expansionHandles, []);
+  assert.ok(packet.compilerState.some((line) => /query_terms=0; minimum_should_match=0; selected_cells=0/.test(line)));
+
+  const repeatedPacket = compileContext(store, "test it again");
+  assert.deepEqual(repeatedPacket.relevantMemory, []);
+  assert.deepEqual(repeatedPacket.expansionHandles, []);
+  store.close();
+});
+
+test("compile treats using Recall as an operating instruction rather than task subject matter", () => {
+  const store = new SqliteStore(":memory:");
+  store.put(buildCell({
+    kind: "ver",
+    title: "Recall AMBIENT benchmark result",
+    body: "unrelated model evaluation",
+    confidence: 0.8,
+  }, { key: "ambient" }));
+
+  const packet = compileContext(store, "can you review using Recall");
+  assert.deepEqual(packet.relevantMemory, []);
+  assert.deepEqual(packet.expansionHandles, []);
+  assert.ok(packet.compilerState.some((line) =>
+    /query_terms=0; minimum_should_match=0; selected_cells=0/.test(line)));
+  store.close();
+});
+
 test("compile renders mini-index lines and respects the limit", () => {
   const store = new SqliteStore(":memory:");
   for (let i = 0; i < 5; i++) {
@@ -225,7 +306,7 @@ test("compileContext: a challenged cell appears in staleOrLowTrust", () => {
   store.close();
 });
 
-test("compileContext: budget/word-count trimming still bounds the packet", () => {
+test("compileContext: normal budgets are bounded and an irreducible tiny packet reports its overflow", () => {
   const store = new SqliteStore(":memory:");
   // Insert many cells so the packet would overflow a tight budget without trimming.
   for (let i = 0; i < 15; i++) {
@@ -248,10 +329,12 @@ test("compileContext: budget/word-count trimming still bounds the packet", () =>
     budgetWords: tightBudget,
   });
 
-  assert.ok(
-    packet.wordCount <= tightBudget + 20, // slight tolerance for final trim pass
-    `wordCount ${packet.wordCount} should be near or below budget ${tightBudget}`,
-  );
+  // Count the full rendered packet, including the formerly omitted headings
+  // and bullets. A minimum audit skeleton can exceed an 80/100-word request.
+  assert.equal(packet.wordCount, formatContextPacket(packet).trim().split(/\s+/).length);
+  assert.ok(packet.compilerState.some(line => line.includes(`budget_overflow_words=${packet.wordCount - tightBudget};`)));
+  const normal = compileContext(store, "watchdog observation", { limit: 15, budgetWords: 300 });
+  assert.ok(normal.wordCount <= 300);
 
   store.close();
 });
@@ -539,7 +622,7 @@ test("compileContext: a degraded store surfaces health lines and the health comp
 
   const packet = compileContext(store, "watchdog", { limit: 10 });
   assert.ok(
-    packet.compilerState.some((l) => /^health=beliefs:/.test(l)),
+    packet.compilerState.some((l) => /^health=scope:context, beliefs:/.test(l)),
     `expected a health compilerState line, got ${JSON.stringify(packet.compilerState)}`,
   );
   assert.ok(
@@ -550,6 +633,24 @@ test("compileContext: a degraded store surfaces health lines and the health comp
     packet.staleOrLowTrust.some((l) => /\[stale:expH\]/.test(l)),
     `expected a health stale line, got ${JSON.stringify(packet.staleOrLowTrust)}`,
   );
+  store.close();
+});
+
+test("compileContext scopes health findings to selected and graph-reachable cells", () => {
+  const store = new SqliteStore(":memory:");
+  store.put(buildCell({ kind: "obs", title: "watchdog current note", body: "tripwire", confidence: 0.8 }, { key: "selected" }));
+  store.put(buildCell({
+    kind: "obs",
+    title: "banana expired note",
+    body: "fruit",
+    confidence: 0.8,
+    expiresAt: "2020-01-01T00:00:00.000Z",
+  }, { key: "unrelated" }));
+
+  const packet = compileContext(store, "watchdog tripwire");
+  assert.ok(!packet.staleOrLowTrust.some((line) => /unrelated|banana expired/.test(line)));
+  assert.ok(!packet.suggestedNextActions.some((line) => /banana expired|unrelated/.test(line)));
+  assert.ok(packet.compilerState.some((line) => /health=scope:context, beliefs:0, contradictions:0, concerns:0, stale:0/.test(line)));
   store.close();
 });
 
@@ -640,8 +741,8 @@ test("expansion handles render categorized with handle, title, and full key; raw
 
   const formatted = formatContextPacket(packet);
   const section = formatted.split("expansion_handles:")[1]!;
-  assert.match(section, /- decisions: dec_[0-9a-f]+ "add watchdog op to the operator" \[deck\]/);
-  assert.match(section, /- beliefs: bel_[0-9a-f]+ "watchdog trips are usually real" \[belk\]/);
+  assert.match(section, /- decisions: dec_[0-9a-f]+ "add watchdog op to the operator" updated\(\d{4}-\d{2}-\d{2}\) \[deck\]/);
+  assert.match(section, /- beliefs: bel_[0-9a-f]+ "watchdog trips are usually real" updated\(\d{4}-\d{2}-\d{2}\) \[belk\]/);
   assert.ok(section.indexOf("- decisions:") < section.indexOf("- beliefs:"), "decisions category comes first");
   store.close();
 });

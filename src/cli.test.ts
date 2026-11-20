@@ -8,6 +8,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runCli } from "./cli.js";
 import { MAX_IMPORT_BYTES, parseCellArchive } from "./adapters.js";
+import { buildCell } from "./build.js";
+import { SqliteStore } from "./store.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -75,6 +77,30 @@ test("validate, admit, search, compile, and cell show work against a routed db",
     const cell = capture(["cell", "show", key, "--db", db]);
     assert.equal(cell.code, 0);
     assert.equal(JSON.parse(cell.stdout).cell.key, key);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("impact traces multiple roots through the CLI", () => {
+  const tmp = tempDir();
+  try {
+    const db = join(tmp, "recall.sqlite3");
+    const store = new SqliteStore(db);
+    store.put(buildCell({ kind: "obs", title: "Root one", body: "root", confidence: 0.8 }, { key: "root0001" }));
+    store.put(buildCell({ kind: "obs", title: "Root two", body: "root", confidence: 0.8 }, { key: "root0002" }));
+    store.put(buildCell({
+      kind: "tsk", title: "Dependent", body: "dependent", confidence: 0.8,
+      edges: [{ relation: "depends_on", target: "root0001" }],
+    }, { key: "child001" }));
+    store.close();
+
+    const result = capture(["impact", "root0001", "root0002", "--depth", "2", "--limit", "10", "--db", db]);
+    assert.equal(result.code, 0, result.stderr);
+    const reports = JSON.parse(result.stdout).reports;
+    assert.equal(reports.length, 2);
+    assert.deepEqual(reports[0].affected.map((row: { key: string }) => row.key), ["child001"]);
+    assert.deepEqual(reports[1].affected, []);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

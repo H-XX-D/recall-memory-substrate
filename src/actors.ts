@@ -6,35 +6,31 @@
 import { calibrationFactor } from "./calibration.js";
 import type { ActorOutcome, Store } from "./types.js";
 
-// A past write is judgeable once the graph has reacted to it: it was superseded,
-// or it carries an incoming *active* contradicts edge. Those are outcome 0
-// (contradicted); every other write by the actor is outcome 1 (survived/held).
-// A soft `concerns` edge does not flip the outcome; only a hard contradiction
-// or a supersession counts as the claim having been wrong.
+// Calibration needs resolved outcomes. Silence, ordinary graph pressure and
+// a newer version of a changing fact do not establish truth or falsity. Only
+// active ver cells marked checked/tested/external can supply an outcome, through
+// supports or contradicts. Disputed and self-referential outcomes remain unknown.
 export function actorOutcomes(
   store: Store,
   actorId: string,
   opts: { excludeKey?: string } = {},
 ): ActorOutcome[] {
-  const outcomes: ActorOutcome[] = [];
-  for (const cell of store.all()) {
-    if (cell.provenance.producedBy !== actorId) continue;
-    if (opts.excludeKey && cell.key === opts.excludeKey) continue;
-    outcomes.push({
-      confidence: cell.scores.conf,
-      contradicted: cell.status === "superseded" || hasActiveContradiction(store, cell.key),
-    });
+  const judgments = new Map<string, { confidence: number; supports: boolean; contradicts: boolean }>();
+  const witnesses = store.activeByKind?.("ver") ?? store.active().filter(cell => cell.kind === "ver");
+  for (const witness of witnesses) {
+    if (witness.provenance.verification === "unverified") continue;
+    for (const edge of witness.edgesOut) {
+      if (edge.relation !== "supports" && edge.relation !== "contradicts") continue;
+      if (edge.target === witness.key || edge.target === opts.excludeKey) continue;
+      const cell = store.get(edge.target);
+      if (!cell || cell.status === "annexed" || cell.provenance.producedBy !== actorId) continue;
+      const judgment = judgments.get(cell.key) ?? { confidence: cell.scores.conf, supports: false, contradicts: false };
+      judgment[edge.relation] = true;
+      judgments.set(cell.key, judgment);
+    }
   }
-  return outcomes;
-}
-
-function hasActiveContradiction(store: Store, key: string): boolean {
-  return store.neighbors(key).some(
-    (link) =>
-      link.direction === "in" &&
-      link.edge.relation === "contradicts" &&
-      link.cell.status === "active",
-  );
+  return [...judgments.values()].filter(judgment => judgment.supports !== judgment.contradicts)
+    .map(judgment => ({ confidence: judgment.confidence, contradicted: judgment.contradicts }));
 }
 
 // The actor's standing calibration factor in [0.5, 1]. Neutral (1) until the

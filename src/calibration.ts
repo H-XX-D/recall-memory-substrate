@@ -11,7 +11,7 @@ export function calibrationFactor(outcomes: ActorOutcome[]): number {
 }
 
 // Mean squared error between stated confidence and the realized binary outcome
-// (1 = survived, 0 = contradicted). Lower is better; 0 for an empty history.
+// (1 = verified support, 0 = verified contradiction). Lower is better; 0 for an empty history.
 export function brierScore(outcomes: ActorOutcome[]): number {
   if (outcomes.length === 0) return 0;
   const total = outcomes.reduce((sum, o) => {

@@ -29,6 +29,8 @@ exists, so do not ask or assert blind:]
 DIG REQUIRED: a row above is marked [SUPERSEDED?]; its title may be out of
 date. Run recall compile "<task>" and recall cell show <id> on it BEFORE you
 act on it.
+IMPACT CHECK REQUIRED: the tripped cell reaches downstream or attached cells.
+Run recall impact 9d3e57b1 and verify affected code, bridges, and tests.
 ```
 
 No query was issued. The hook fired, ranked the graph against the prompt, flagged a belief that has been contradicted since it was written, and left an obligation the stop gate will check before the turn is allowed to end.
@@ -36,9 +38,9 @@ No query was issued. The hook fired, ranked the graph against the prompt, flagge
 ## What it does
 
 - **Primer on every prompt.** A per-turn mini-index of the cells relevant to what the user just asked, with contradiction and staleness flags, injected through session hooks.
-- **Compile packets.** `recall compile "<task>"` turns a task description into a budgeted, sectioned context packet: relevant memory, active beliefs, conflicts, dependencies, risks, open tasks, and a categorized expansion index, ranked by BM25 fused with graph degree, effective confidence, and recency.
+- **Compile packets.** `recall compile "<task>"` turns a task description into a budgeted, sectioned context packet: relevant memory, active beliefs, conflicts, dependencies, risks, open tasks, and a categorized expansion index. A context-only intent pass removes procedural/rating filler, then distinct-term coverage and explicit identifiers constrain candidates before BM25, graph degree, effective confidence, and recency fusion. A query without concrete terms returns no matches. The reader still needs to inspect the selected evidence for relevance and sufficiency. Plain `recall search` stays broad.
 - **A single write gate.** Every write is schema-validated, deduplicated, checked for dangling references, and attenuated when a claim is stated more strongly than its evidence supports. Credential-shaped strings are detected and the cell is automatically marked `sensitivity: secret` with a warning, never blocked; the store is a local file you keep out of version control. The gate answers with guidance: similar cells to link, a better kind if one fits, what would restore capped confidence.
-- **Turn gates.** A stop hook can hold the turn open until flagged cells were actually read, or until the agent wrote back what it learned. Forgetting stops being an option.
+- **Turn gates.** A stop hook can hold the turn open until flagged cells were actually read, their downstream and attached impact paths were checked, or the agent wrote back what it learned. Forgetting stops being an option.
 - **A runtime, not a store.** Decay ticks, effective-confidence recomputation, standing programs (score, witness emission, tag projection, watch, drift, quorum, trend, reflex, allocation), evals, and health checks run deterministically between turns, no model in the loop. The memory is alive between LLM calls.
 - **Agents handle their own memory.** The agent that does the work is the agent that writes the memory, through the gate, and the hooks make sure it happens. No extractor model, no embedding service required, no separate memory bill: one model start to finish, plus deterministic code for everything between turns.
 - **Local first.** One SQLite file per graph on your machine. No server, no cloud, no API key. Portable JSON archives, plus importers for mem0, Zep, and Claude Code auto-memory.
@@ -105,6 +107,15 @@ Memory is a graph of ten typed cell kinds (decisions, observations, beliefs, tas
 
 Reading is navigation, not a pre-committed blob: the compile packet leads with ids and one-line summaries, and the categorized expansion index tells the agent exactly what each handle is before it spends context expanding anything.
 
+Health reports inspect all active records in the selected store. Context packets
+keep health checks scoped to the task and distinguish authored contradictions
+from operational concerns. Missing and ambiguous relationship targets remain
+visible for investigation; the report does not guess which record was intended.
+MCP health defaults to complete counts with selected finding IDs, avoiding a
+large graph-wide payload in routine context. Request `detail: "full"` for an
+audit, or use `recall health --summary` for the compact CLI view. These display
+choices preserve the complete scan and derived witnesses.
+
 ## Why Recall instead of a memory layer
 
 A memory layer gives your code `search()` and `add()`, and memory works whenever the application remembers to call them. That is the pull assumption, and it is where the failure lives: the agent that did not know it should ask, the turn that ended without writing back, the stale fact nobody reconciled.
@@ -122,10 +133,19 @@ That makes it the natural companion to RAG, not a replacement for it. The graph 
 Start with [How Recall works](docs/overview.md), a guided walkthrough of the whole system; the references below specify each surface.
 
 - **CLI**: about fifty verbs covering writes, compile, search, graph structures, standing programs, evals, health, import and export, maintenance, and assistant sync. [Reference](docs/cli.md).
-- **MCP**: nineteen tools over stdio for any MCP client: search, semantic retrieval, compile, gated writes with guidance, hyperedges, DAG analysis, programs, health. [Reference](docs/mcp.md).
+- **MCP**: twenty-one tools over stdio for any MCP client: search, semantic retrieval, compile, explicit graph routing and discovery, gated writes with guidance, hyperedges, DAG analysis, programs, health. [Reference](docs/mcp.md).
 - **Hooks**: session start directive, per-prompt primer, structured tool evidence, stop-gate obligations, optional fail-closed write-back gate, and a native Codex port. [Integrations](docs/integrations.md).
 - **Library**: the same engine as TypeScript imports from `src/`.
 - **Moving memory**: archives and importers, dry-run first, exactly idempotent. [Import and export](docs/import-export.md).
+
+Task-context retrieval combines lexical relevance with authored subject identities
+and a bounded recent-subject route. Explicit identifiers and source filenames
+constrain lexical seeds; checked references with sources keep their ordinary
+weight. Packet entries expose record update dates to aid inspection of history
+and corrections. These signals do not establish that the evidence is current
+or sufficient to answer a question. Custom [evaluation suites](docs/cli.md#programs-and-evals)
+can require stable evidence IDs, reject unwanted IDs, and assert empty results.
+The default smoke suite checks operation; it does not establish real-task accuracy.
 
 ## Development
 

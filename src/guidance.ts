@@ -3,6 +3,7 @@
 // suggestions are opt-in and only ever return ready-to-admit proposals.
 import type { Cell, Kind, Store, WriteProposal } from "./types.js";
 import { programSpecFromCell, selectProgramMembers } from "./programs.js";
+import { searchTerms } from "./retrieval.js";
 
 export type SuggestedRelation = "supports" | "supersedes" | "depends_on";
 
@@ -11,7 +12,8 @@ export interface CandidateEdge {
   handle: string;
   title: string;
   kind: Kind;
-  relation: SuggestedRelation;
+  /** null means similarity alone cannot establish an evidence/dependency edge. */
+  relation: SuggestedRelation | null;
   score: number;
   reason: string;
 }
@@ -91,7 +93,7 @@ const MAX_MATCHING_PROGRAMS = 5;
 
 function matchingPrograms(store: Store, cell: Cell): MatchingProgram[] {
   const out: MatchingProgram[] = [];
-  for (const prg of store.active()) {
+  for (const prg of store.activeByKind?.("prg") ?? store.active().filter(c => c.kind === "prg")) {
     if (prg.kind !== "prg" || cell.programs.includes(prg.key)) continue;
     try {
       const spec = programSpecFromCell(prg);
@@ -109,10 +111,13 @@ function matchingPrograms(store: Store, cell: Cell): MatchingProgram[] {
 
 function candidateEdges(store: Store, cell: Cell, max: number): CandidateEdge[] {
   const query = [cell.title, ...(cell.tags.topics ?? [])].join(" ").trim();
-  if (query.length === 0) return [];
+  const terms = searchTerms(query);
+  if (terms.length === 0 || max <= 0) return [];
   const linked = new Set(cell.edgesOut.map((e) => e.target));
   const out: CandidateEdge[] = [];
-  for (const hit of store.search(query, { limit: max * 4 })) {
+  for (const hit of store.search(query, {
+    limit: max * 4, focusOnly: true, minimumShouldMatch: Math.min(2, terms.length),
+  })) {
     const target = hit.cell;
     if (target.key === cell.key || target.status !== "active" || target.kind === "prg") continue;
     if (linked.has(target.key) || linked.has(target.handle)) continue;
@@ -129,17 +134,17 @@ function candidateEdges(store: Store, cell: Cell, max: number): CandidateEdge[] 
   return out;
 }
 
-function suggestRelation(cell: Cell, target: Cell): { relation: SuggestedRelation; reason: string } {
+function suggestRelation(cell: Cell, target: Cell): { relation: SuggestedRelation | null; reason: string } {
   if (target.kind === cell.kind && nearIdenticalTitle(cell.title, target.title)) {
     return { relation: "supersedes", reason: "same kind with a near-identical title; if this replaces it, a supersedes edge preserves the lineage" };
   }
   if (target.kind === "bel" || target.kind === "hyp") {
-    return { relation: "supports", reason: "evidence for this claim raises its effective confidence (use contradicts instead if it disputes it)" };
+    return { relation: null, reason: "related claim; inspect both records to determine whether this supports or contradicts it, or establishes no evidence relationship" };
   }
   if (cell.kind === "tsk" && (target.kind === "obj" || target.kind === "tsk")) {
-    return { relation: "depends_on", reason: "linking open work to what it serves populates the compile dependencies section" };
+    return { relation: null, reason: "related work; use depends_on only if this task actually requires the target, not merely because they share a topic" };
   }
-  return { relation: "supports", reason: "related active cell; a supports edge records why they belong together" };
+  return { relation: null, reason: "related active cell; similarity is not evidence of support, contradiction or dependency; inspect before choosing a relationship" };
 }
 
 function nearIdenticalTitle(a: string, b: string): boolean {

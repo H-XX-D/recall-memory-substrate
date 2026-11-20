@@ -657,7 +657,7 @@ test("analyzeMemory: an empty store produces a single no-pressure nextActions li
   }
 });
 
-test("analyzeMemory: nextActions names dangling edge pruning when dangling edges exist", () => {
+test("analyzeMemory: nextActions names unresolved edge inspection when dangling edges exist", () => {
   const store = new SqliteStore(":memory:");
   try {
     const source = buildCell(
@@ -672,7 +672,7 @@ test("analyzeMemory: nextActions names dangling edge pruning when dangling edges
     );
     store.put(source);
     const report = analyzeMemory(store);
-    assert.ok(report.nextActions.some((line) => /prune/i.test(line) && /1/.test(line)));
+    assert.ok(report.nextActions.some((line) => /resolve 1 unresolved edge/i.test(line) && /inspect/i.test(line)));
   } finally {
     store.close();
   }

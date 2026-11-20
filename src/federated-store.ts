@@ -5,7 +5,7 @@
 // accidentally mixing domains.
 import { existsSync } from "node:fs";
 import { SqliteStore } from "./store.js";
-import type { Cell, DagOverlay, Edge, Hyperedge, HyperedgeMember, Kind, NeighborLink, SearchHit, SemanticVector, Store, StoreStats } from "./types.js";
+import type { Cell, DagOverlay, Edge, Hyperedge, HyperedgeMember, Kind, NeighborLink, SearchHit, SearchOptions, SemanticVector, Store, StoreStats } from "./types.js";
 
 export const FEDERATED_READ_ONLY_MESSAGE =
   "federated read store is read-only; route writes to a home or project local";
@@ -57,12 +57,36 @@ export class FederatedReadStore implements Store {
     return this.lookupByKey(handle, (store, bare) => store.getByHandle(bare));
   }
 
+  findByKeyPrefix(prefix: string, limit = 2): Cell[] {
+    const { graph, key } = decodeFederatedKey(prefix);
+    const members = graph === undefined ? this.members : [this.byGraph.get(graph)].filter((m): m is OpenMember => !!m);
+    const matches: Cell[] = [];
+    for (const member of members) {
+      const cells = member.store.findByKeyPrefix?.(key, limit) ?? member.store.all().filter(cell => cell.key.startsWith(key)).slice(0, limit);
+      matches.push(...cells.map(cell => prefixCell(member.graph, cell)));
+      if (matches.length >= limit) break;
+    }
+    return matches.slice(0, limit);
+  }
+
   all(): Cell[] {
     return this.members.flatMap((member) => member.store.all().map((cell) => prefixCell(member.graph, cell)));
   }
 
   active(): Cell[] {
     return this.members.flatMap((member) => member.store.active().map((cell) => prefixCell(member.graph, cell)));
+  }
+
+  activeByKind(kind: Kind): Cell[] {
+    return this.members.flatMap(({ graph, store }) =>
+      (store.activeByKind?.(kind) ?? store.active().filter(cell => cell.kind === kind))
+        .map(cell => prefixCell(graph, cell)));
+  }
+
+  /** Read-only owner scope for program selectors; avoid hydrating unrelated graphs. */
+  activeInGraph(graph: string): Cell[] {
+    const member = this.byGraph.get(graph);
+    return member ? member.store.active().map(cell => prefixCell(graph, cell)) : [];
   }
 
   neighbors(key: string): NeighborLink[] {
@@ -88,18 +112,21 @@ export class FederatedReadStore implements Store {
     return undefined;
   }
 
-  search(query: string, opts: { limit?: number } = {}): SearchHit[] {
+  search(query: string, opts: SearchOptions = {}): SearchHit[] {
     const limit = opts.limit ?? 10;
     if (limit <= 0) return [];
 
     const hits: SearchHit[] = [];
     for (const member of this.members) {
-      for (const hit of member.store.search(query, { limit })) {
+      for (const hit of member.store.search(query, {
+        ...opts, limit,
+      })) {
         hits.push({ ...hit, cell: prefixCell(member.graph, hit.cell) });
       }
     }
     hits.sort(
       (a, b) =>
+        (opts.order === "recent" ? b.cell.updatedAt.localeCompare(a.cell.updatedAt) : 0) ||
         b.score - a.score ||
         b.cell.updatedAt.localeCompare(a.cell.updatedAt) ||
         a.cell.key.localeCompare(b.cell.key),
@@ -241,11 +268,14 @@ export class FederatedReadStore implements Store {
       return cell && member ? prefixCell(member.graph, cell) : undefined;
     }
 
+    let match: Cell | undefined;
     for (const member of this.members) {
       const cell = lookup(member.store, value);
-      if (cell) return prefixCell(member.graph, cell);
+      if (!cell) continue;
+      if (match) throw new Error(`ambiguous cell reference: ${value}; qualify it with a graph name`);
+      match = prefixCell(member.graph, cell);
     }
-    return undefined;
+    return match;
   }
 }
 

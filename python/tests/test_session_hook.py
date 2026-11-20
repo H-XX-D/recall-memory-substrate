@@ -21,7 +21,9 @@ ROOT = Path(__file__).resolve().parents[2]
 HOOK = ROOT / "integrations" / "claude" / "hooks" / "recall-session-start.py"
 CLI = ROOT / "dist" / "cli.js"
 
-STALE_REVERIFY = "2999-01-01T00:00:00Z"
+# A stale fixture must have an elapsed deadline. Merely scheduling a future
+# review is not a reason to interrupt the agent or arm a dig obligation.
+STALE_REVERIFY = "2000-01-01T00:00:00Z"
 
 
 def scrubbed_env(**extra: str) -> dict[str, str]:
@@ -71,6 +73,9 @@ class SessionHookTests(unittest.TestCase):
     nodiff_dir: Path
     cell_plain: dict
     cell_stale: dict
+    cell_downstream: dict
+    cell_noise: dict
+    cell_procedural_noise: list[dict]
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -106,6 +111,57 @@ class SessionHookTests(unittest.TestCase):
                 "reverifyAfter": STALE_REVERIFY,
             },
         )
+        cls.cell_downstream = admit(
+            db,
+            {
+                "kind": "tsk",
+                "title": "Retry scheduler integration follows retry budget",
+                "body": "The scheduler integration depends on the retry budget contract.",
+                "confidence": 0.8,
+                "topics": ["retry"],
+                "edges": [{"relation": "depends_on", "target": cls.cell_stale["key"]}],
+            },
+        )
+        cls.cell_future = admit(
+            db,
+            {
+                "kind": "obs",
+                "title": "Cobalt review schedule remains current",
+                "body": "The next review is scheduled for the future.",
+                "confidence": 0.8,
+                "reverifyAfter": "2999-01-01T00:00:00Z",
+            },
+        )
+        cls.cell_noise = admit(
+            db,
+            {
+                "kind": "ver",
+                "title": "Fresh rebuilt harness reached a 10 percent rough pass",
+                "body": "Benchmark verification result for an unrelated harness.",
+                "confidence": 0.8,
+                "topics": ["benchmark"],
+            },
+        )
+        cls.cell_procedural_noise = [
+            admit(
+                db,
+                {
+                    "kind": "ver",
+                    "title": "Gate fix closes injection-suite finding",
+                    "body": "The test output is resistant again.",
+                    "confidence": 0.8,
+                },
+            ),
+            admit(
+                db,
+                {
+                    "kind": "ver",
+                    "title": "Windows CI is green",
+                    "body": "Test jobs completed with clean output.",
+                    "confidence": 0.8,
+                },
+            ),
+        ]
 
         cls.bin_dir = cls.base / "bin"
         cls.bin_dir.mkdir()
@@ -169,7 +225,7 @@ class SessionHookTests(unittest.TestCase):
         path.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
         return path
 
-    # --- (a) --prompt pushes a mini-index plus the PROMPT_DIRECTIVE primer ---
+    # --- (a) --prompt pushes a routing-only mini-index and short directive ---
     def test_prompt_mode_pushes_mini_index_with_prompt_directive(self) -> None:
         tpath = self.transcript("transcript-a.jsonl", [noise_line()])
         proc = self.run_hook(
@@ -185,14 +241,98 @@ class SessionHookTests(unittest.TestCase):
         self.assertIn("[Recall mini-index for THIS prompt", ctx)
         self.assertRegex(ctx, r"\[obs:(?:[a-z0-9_-]+:)*[0-9a-f]{8}[0-9a-f-]*\]")
         self.assertIn("Cache ttl sixty seconds", ctx)
-        # v5 renders empty sections as `- none (populated by ...)`; those hint
-        # placeholders must not count as tripwires.
-        self.assertIn("This is awareness, not a substitute.", ctx)
+        # This row itself is current. Unshown global tripwire counts and compile
+        # score metadata must not leak into ambient precompile context.
+        self.assertNotIn("DIG REQUIRED", ctx)
+        self.assertIn("[Recall route only:", ctx)
+        self.assertIn("this pointer is not evidence", ctx)
+        self.assertNotIn("[Recall primer: this forward pass]", ctx)
         self.assertNotIn("tripwires elsewhere", ctx)
-        self.assertIn("[Recall primer: this forward pass]", ctx)
-        self.assertIn("capacity for better things.", ctx)
+        self.assertNotIn("conf(", ctx)
+        self.assertNotIn("eff(", ctx)
+        self.assertNotIn("curr(", ctx)
+        self.assertNotIn("sal(", ctx)
+
+    def test_prompt_mode_suppresses_single_token_score_noise(self) -> None:
+        tpath = self.transcript("transcript-relevance.jsonl", [noise_line()])
+        proc = self.run_hook(
+            ["--prompt"],
+            {
+                "prompt": "make it 10/10",
+                "session_id": "sess-relevance",
+                "transcript_path": str(tpath),
+                "cwd": str(self.work),
+            },
+        )
+        ctx = self.hook_context(proc, "UserPromptSubmit")
+        self.assertNotIn("[Recall mini-index for THIS prompt", ctx)
+        self.assertNotIn("Fresh rebuilt harness", ctx)
+
+    def test_prompt_mode_suppresses_generic_procedural_overlap(self) -> None:
+        tpath = self.transcript("transcript-procedural-relevance.jsonl", [noise_line()])
+        proc = self.run_hook(
+            ["--prompt"],
+            {
+                "prompt": "test it out",
+                "session_id": "sess-procedural-relevance",
+                "transcript_path": str(tpath),
+                "cwd": str(self.work),
+            },
+        )
+        ctx = self.hook_context(proc, "UserPromptSubmit")
+        self.assertNotIn("[Recall mini-index for THIS prompt", ctx)
+        self.assertNotIn("Gate fix closes", ctx)
+        self.assertNotIn("Windows CI", ctx)
+
+    def test_prompt_mode_suppresses_repeated_generic_procedural_request(self) -> None:
+        tpath = self.transcript("transcript-procedural-again.jsonl", [noise_line()])
+        proc = self.run_hook(
+            ["--prompt"],
+            {
+                "prompt": "test it again",
+                "session_id": "sess-procedural-again",
+                "transcript_path": str(tpath),
+                "cwd": str(self.work),
+            },
+        )
+        ctx = self.hook_context(proc, "UserPromptSubmit")
+        self.assertNotIn("[Recall mini-index for THIS prompt", ctx)
+        self.assertNotIn("Gate fix closes", ctx)
+
+    def test_prompt_mode_treats_using_recall_as_an_operating_instruction(self) -> None:
+        tpath = self.transcript("transcript-using-recall.jsonl", [noise_line()])
+        proc = self.run_hook(
+            ["--prompt"],
+            {
+                "prompt": "can you review using Recall",
+                "session_id": "sess-using-recall",
+                "transcript_path": str(tpath),
+                "cwd": str(self.work),
+            },
+        )
+        ctx = self.hook_context(proc, "UserPromptSubmit")
+        self.assertNotIn("[Recall mini-index for THIS prompt", ctx)
+        self.assertNotIn("Fresh rebuilt harness", ctx)
+        self.assertNotIn("Gate fix closes", ctx)
 
     # --- (b) a stale row is tagged and the dig obligation is recorded ---
+    def test_future_review_date_does_not_arm_a_stale_dig_obligation(self) -> None:
+        tpath = self.transcript("transcript-future.jsonl", [noise_line()])
+        proc = self.run_hook(
+            ["--prompt"],
+            {
+                "prompt": "Cobalt review schedule",
+                "session_id": "sess-future",
+                "transcript_path": str(tpath),
+                "cwd": str(self.work),
+            },
+        )
+        ctx = self.hook_context(proc, "UserPromptSubmit")
+        self.assertIn("Cobalt review schedule", ctx)
+        self.assertNotIn("[STALE]", ctx)
+        self.assertNotIn("DIG REQUIRED", ctx)
+        self.assertFalse(self.state_path("sess-future").exists())
+
     def test_prompt_mode_tags_stale_row_and_records_dig_state(self) -> None:
         tpath = self.transcript("transcript-b.jsonl", [noise_line(), noise_line()])
         proc = self.run_hook(
@@ -207,10 +347,13 @@ class SessionHookTests(unittest.TestCase):
         ctx = self.hook_context(proc, "UserPromptSubmit")
         self.assertIn("[STALE]", ctx)
         self.assertIn("DIG REQUIRED", ctx)
+        self.assertIn("IMPACT CHECK REQUIRED", ctx)
+        self.assertIn(self.cell_downstream["key"][:8], ctx)
         state_file = self.state_path("sess-b")
         self.assertTrue(state_file.exists(), "dig state was not recorded under RECALL_HOME")
         state = json.loads(state_file.read_text(encoding="utf-8"))
         self.assertIn(self.cell_stale["key"][:8], state.get("ids") or [])
+        self.assertIn(self.cell_downstream["key"][:8], [row["id"] for row in state.get("impact") or []])
         self.assertEqual(state.get("from_line"), 2)
 
     # --- (c) --stop blocks when the reply names a flagged cell without reading it ---
@@ -237,8 +380,39 @@ class SessionHookTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = json.loads(proc.stdout)
         self.assertEqual(out.get("decision"), "block", proc.stdout)
-        self.assertIn("DIG REQUIRED", out.get("reason") or "")
         self.assertIn(id8, out.get("reason") or "")
+        self.assertIn("IMPACT CHECK REQUIRED", out.get("reason") or "")
+
+    def test_post_tool_impact_read_clears_dependency_tripwire(self) -> None:
+        id8 = self.cell_stale["key"][:8]
+        tpath = self.transcript("transcript-impact.jsonl", [noise_line()])
+        base = {
+            "session_id": "sess-impact",
+            "turn_id": "turn-impact",
+            "transcript_path": str(tpath),
+            "cwd": str(self.work),
+        }
+        prompt = self.run_hook(
+            ["--prompt"],
+            {**base, "prompt": "retry budget capped at five attempts"},
+        )
+        self.assertEqual(prompt.returncode, 0, prompt.stderr)
+        tool = self.run_hook(
+            ["--tool"],
+            {
+                **base,
+                "tool_name": "Bash",
+                "tool_input": {"command": f"recall impact {id8}"},
+                "tool_response": {"exit_code": 0},
+            },
+        )
+        self.assertEqual(tool.returncode, 0, tool.stderr)
+        stop = self.run_hook(
+            ["--stop"],
+            {**base, "last_assistant_message": f"Working from retry budget cell {id8}."},
+        )
+        self.assertEqual(stop.returncode, 0, stop.stderr)
+        self.assertEqual(stop.stdout, "")
 
     # --- (c2) the dig state title is the cell's quoted title, not the whole v5
     #     score-notation row, so a reply sharing only notation words (review,

@@ -81,12 +81,72 @@ recall storage --project my-project
 description: the top-ranked cells plus a memory health summary, formatted as
 compact text. Flags:
 
-- `--words 900`: word budget for the packet (default 900).
+- `--words 900`: target word budget for the complete rendered packet, including headings and bullets (default 900).
 - `--limit 10`: maximum number of cells to include (default 10).
 - `--no-health`: omit the memory health summary.
 - `--inline-refs`: inline the resolved values of any reference fields instead
   of leaving them as pointers.
 - `--ref-params`: include reference parameters in the inlined output.
+
+Compile is precision-gated before fusion: canonical query terms are Unicode
+normalized, lowercased, deduplicated, and stripped of closed-class stopwords.
+Context routing also removes procedural/rating filler such as `test it out`
+and `make it 10/10`, plus generic tool-invocation phrasing such as `can you
+review using Recall`. The name remains a topic in requests such as `improve
+Recall` and `Recall retrieval`. Single-topic requests prefer matching handles,
+titles, tags, or summaries. Within that candidate pool, authored entity tags
+prefer memories about the named subject over incidental mentions; compound
+names such as `Recall-Personal` retain their parent identity. Untagged corpora
+keep the lexical behavior, and requests with no subject-field matches fall
+back to body text. Multi-term queries prefer matching authored identities and
+retain untagged lexical candidates; if no identity matches, ordinary lexical
+retrieval remains available. The strongest lexical candidate also remains
+eligible when it outranks every subject match: a shared tool tag is not an
+explicit user filter. Version suffixes and repository namespaces preserve the
+parent identity (for example, `Example Game 2.1` and `owner/project`). A second, bounded route
+interleaves up to two recent subject records (`floor(limit/4)`, capped at two)
+that satisfy the same distinct-term gate in handles, titles, tags or summaries.
+They are marked `via(recent_subject)`. The strongest lexical result stays first;
+limits below four do not reserve recent slots. Eligibility is applied before
+limits in each database and across the read union. This is lexical retrieval
+with identity and recency routes, not semantic paraphrase understanding.
+Imported code-symbol observations receive the same lexical discount as
+reference stubs unless the task explicitly names a symbol or source file.
+References marked checked, tested, or external with at least one source link
+retain ordinary lexical weight in task packets; their kind alone does not make
+them stubs. This does not independently verify their contents.
+
+Explicit identifiers constrain lexical seeds before result limits. Examples
+include `project-7391`, `issue 43`, `QPLIB 8616`, and `route.ts`. The compiler
+checks the complete question for these identifiers, including after the first
+eight ranking terms, and requires a literal match for at least one of up to 32
+named identifiers. Alternatives let comparisons retrieve separate records for
+each instance. FTS stemming and LIKE substrings cannot satisfy this identifier
+check. A bare quantity or year is not assumed to identify an instance. The
+`identifier_anchors` compiler entry reports the constraint; authored graph
+dependencies may still expand beyond it. Ordinary search keeps its broad
+behavior.
+
+When no concrete anchor remains, compile returns a loud miss. A one-anchor task requires that anchor, tasks with two to five anchors require two
+distinct matches, and longer tasks require three. Cells that fail this gate do
+not seed graph traversal. Health findings and suggested actions are limited to
+the selected/reachable context rather than the entire graph. Health checks
+inspect those cells directly, even when they fall outside the global health
+sample. Future review/expiry dates alone do not mark a cell stale.
+Primary rows and expansion entries show `updated(YYYY-MM-DD)` from the record's
+`updatedAt`. This is a record update date, not the date when a claim became true.
+Inspect bodies, sources, and correction relationships before treating a
+historical claim as current. Lexical eligibility does not establish that a
+record answers the question; unrelated matches can still pass a coverage gate.
+
+Budget trimming removes optional detail and secondary expansion-index entries
+before primary retrieval rows. Conflicts, risks, stale warnings, inactive
+dependencies, and standing-program routes are protected. If the audit skeleton
+and protected routes exceed a very small budget, `compiler_state` reports
+`budget_overflow_words` explicitly. The library's `wordCount` is the actual
+whitespace word count of `formatContextPacket(packet)`; the full traversal key
+list remains available as `expansionHandles` even when the rendered index is
+trimmed. Word budgets are not model-token budgets.
 
 ```sh
 recall compile "what should I remember before this task?" --project my-project
@@ -94,7 +154,10 @@ recall compile "release checklist" --words 500 --limit 5 --project my-project
 ```
 
 **`recall search "query"`** runs lexical FTS5/BM25 search and prints the
-query plus a list of hits. `--limit 10` caps the number of hits (default 10).
+query plus a list of hits. It uses the same canonical tokenizer but deliberately
+keeps high-recall any-term semantics and does not remove procedural terms;
+task compilation applies the stricter intent and coverage gates described
+above. `--limit 10` caps the number of hits (default 10).
 
 ```sh
 recall search "routing" --project my-project
@@ -147,8 +210,33 @@ outgoing edges, derivation lineage, and any expansion handles it exposes. The
 target can be a cell key, a short handle, or a handle with a field reference
 (for example `handle#scores.effective`).
 
+A field reference returns only the cell identity, status and `requestedField`
+(path, exact value and preview). `#content.title`, `#content.summary` and
+`#content.body` alias the flat content fields. Unknown fields raise an error.
+Use `--summary` to omit the body and show provenance plus up to 20 compact
+relationship summaries. A plain `cell show` retains the complete inspection
+output. Short hex prefixes use an indexed lookup; ambiguous handles and
+prefixes require a longer ID. Federated graph qualifiers constrain resolution.
+
 ```sh
 recall cell show a1b2 --project my-project
+recall cell show 'a1b2#content.summary' --project my-project
+recall cell show a1b2 --summary --project my-project
+```
+
+**`recall impact <key-or-handle>... [--depth 4] [--limit 50]`** traces what
+must be reviewed if one or more cells trip. The transitive `affected` set
+follows authored impact direction: if `A depends_on B` or `A derived_from B`,
+then a trip on B reaches A; if A `supports`, `contradicts`, or `concerns` B,
+then a trip on A reaches B. The one-hop `attached` set includes an active
+superseding replacement, cells sharing an exact `sourceRefs` value, and cells
+in the same hyperedge. Attachments are reported without being treated as
+causal. Inactive downstream cells are skipped, traversal is cycle-safe, and
+the depth and result caps are included in the JSON report. `truncated` is true
+whenever either bound omits an otherwise eligible affected or attached target.
+
+```sh
+recall impact a1b2 c3d4 --depth 4 --limit 50 --project my-project
 ```
 
 ## Writing
@@ -222,9 +310,12 @@ computed against the store at admit time and never persisted:
 
 - `candidateEdges`: up to three similar active cells the new cell does not
   already link, each with the target's key, handle, title, and kind, a
-  suggested relation (`supports`, `supersedes`, or `depends_on`), its
-  lexical score, and a reason. The cell itself, cells it already links, and
-  `prg` cells are excluded.
+  `relation`, lexical score, and reason. Similarity alone returns `relation: null`;
+  inspect the records before selecting support, contradiction, or dependency.
+  A same-kind near-duplicate can suggest `supersedes`, conditional on it actually
+  replacing the prior record. Candidates must match up to two distinct query
+  terms in handles, titles, tags or summaries. The cell itself, already linked
+  targets, and `prg` cells are excluded.
 - `matchingPrograms`: up to five existing standing programs whose target
   already selects the new cell, each `{ key, handle, title, operation }`, so
   the writer knows what will watch the cell without asking. Naming a program
@@ -398,14 +489,60 @@ inspects.
 - `recall eval list [--limit 10]`: lists recorded eval runs.
 - `recall eval show <id>`: prints one recorded eval run in full.
 
+The default suite checks operation and sampled structural invariants; it does
+not measure task accuracy. Custom `search`, `semantic`, and `compile` cases can
+specify `expectedIds` (all must appear), `forbiddenIds`, `minResults`, and
+`maxResults` (`0` asserts an empty result). IDs are exact stable keys; qualify
+them with a graph in a union. Compile cases check IDs visible in the final
+budgeted evidence, not hidden expansion handles or the echoed objective.
+`expectContains` also excludes the echoed objective and compiler metadata.
+The library's supplied `now` is passed into compilation for reproducible runs.
+
+```json
+{
+  "name": "project-evidence-regression",
+  "cases": [
+    { "name": "verified fix", "kind": "compile", "task": "project atomic writes", "expectedIds": ["replace-with-the-evidence-key"], "maxWords": 900 },
+    { "name": "unknown subject", "kind": "compile", "task": "unknown-project-needle", "maxResults": 0 }
+  ]
+}
+```
+
+Results report `retrievedIds`, `missingIds`, `forbiddenFound`, and `countOk`.
+Ambiguous handles are counted by the identity invariant; ambiguous relationship
+targets fail the edge invariant. Unexpected resolver errors fail verification
+instead of being treated as successful ambiguity handling.
+
 ```sh
 recall eval run --derive --project my-project
 recall eval run --json suite.json --project my-project
 ```
 
-**`recall health [--derive]`** analyzes overall memory health: belief
-pressure, stale findings, contradictions, dangling edges, provenance health,
-and critical warnings. Add `--derive` to admit the report as a derived
+**`recall health [--summary] [--derive]`** analyzes overall memory health: belief
+pressure, stale findings, authored contradictions, operational concerns, dangling edges, provenance health,
+and critical warnings. It examines all active cells in the selected store or
+read union; `provenance.totalCells` records the analyzed count. This is a full
+explicit health scan, while compile health stays scoped to the task's records.
+The legacy `contradictions` array contains both `contradicts` and `concerns`
+findings. Inspect `relation`: a concern does not assert that its target is false,
+and a contradiction edge is an authored claim requiring evidence review.
+Context counts and next actions distinguish the two relations.
+
+The CLI returns the full report by default. `--summary` keeps complete
+`findingCounts` and explicit `omittedFindings` counts while showing up to eight
+examples per category (including each challenge relation and top producers).
+Titles and review text become previews, with stable IDs retained for expansion.
+This changes presentation only; the scan and any derived witness stay complete.
+MCP health uses this compact view by default and offers `detail: "full"`.
+
+The legacy `dangling` object reports unresolved targets with `byReason.missing`
+and `byReason.ambiguous` counts and a `reason` on each example. An ambiguous
+handle does not crash the report or select an arbitrary target. Inspect source
+evidence and disambiguate before repairing or removing a relationship; this
+read does not mutate the graph. Unexpected storage errors are not hidden as
+ordinary unresolved links.
+
+Add `--derive` to admit the report as a derived
 witness cell; the derivation key is bucketed by calendar day (UTC) and
 project, so only the first `--derive` on a given day admits a new witness,
 and later runs the same day report `duplicateOf` regardless of whether the
@@ -548,6 +685,19 @@ recall reindex --missing-only --project my-project
 ```
 
 ## Maintenance and scheduling
+
+**`recall repair-edges [--apply]`** audits legacy relationship targets in the
+routed local database. The default is a dry run. It reports planned handle-to-ID
+changes and unresolved missing, ambiguous or conflicting-weight targets. With
+`--apply`, it normalizes only unambiguous links and refreshes direct evidence
+scores in one transaction. An error rolls back the whole repair. Authored text,
+weights, lifecycle states and timestamps are preserved; historical supersession
+side effects are not replayed. Repeating an applied repair is a no-op.
+
+```sh
+recall repair-edges --project my-project
+recall repair-edges --apply --project my-project
+```
 
 **`recall maintain`** runs one composed maintenance pass over the resolved
 store: an operator tick, an eval run, a memory health check, and a semantic

@@ -134,7 +134,9 @@ def resolve_cli(cli: str | None = None) -> list[str]:
 
 
 def _command_for(value: str) -> list[str]:
-    parts = shlex.split(value)
+    # An existing literal path wins over command-line tokenization. Otherwise
+    # installations on volumes with spaces are split into nonexistent commands.
+    parts = [str(Path(value).expanduser())] if Path(value).expanduser().is_file() else shlex.split(value)
     if len(parts) != 1:
         return parts
     path = Path(parts[0]).expanduser()

@@ -7,11 +7,15 @@ import { quoteString } from "./address.js";
 import {
   degreeMap,
   fuseCandidates,
+  contextMinimumShouldMatch,
+  contextAnchorTerms,
+  contextSearchTerms,
+  matchesQuerySubject,
   TASK_CONTEXT_KIND_FACTOR,
   type RankedHit,
 } from "./retrieval.js";
-import { analyzeMemory, type MemoryHealthReport } from "./analysis.js";
-import { programSpecFromCell, type ProgramSpec } from "./programs.js";
+import { analyzeContext, challengeReviewActions } from "./analysis.js";
+import { programSpecFromCell, selectProgramMembers, type ProgramSpec } from "./programs.js";
 import {
   cellReferenceView,
   parseCellReference,
@@ -25,6 +29,7 @@ export interface CompileResult {
 }
 
 export interface ContextCompileOptions {
+  scope?: string; // optional caller-supplied routing identity, counted in the budget
   limit?: number;
   budgetWords?: number;
   includeConflicts?: boolean;
@@ -61,11 +66,81 @@ export function compile(
   opts: { limit?: number } = {},
 ): CompileResult {
   const limit = opts.limit ?? 10;
-  const hits = store.search(query, { limit });
+  const terms = contextSearchTerms(query);
+  const anchors = contextAnchorTerms(query);
+  const hits = diversifyContextHits(store, terms, contextHits(store, terms, limit, anchors), limit, anchors);
   const lines = hits.map((h) =>
     renderMiniIndexLine(h.cell, { expand: h.cell.flags.requiresReview }),
   );
   return { hits, lines };
+}
+
+// Keep lexical relevance as the main route. Up to two additional routes
+// protect recent, explicitly named subjects from historical duplicate density.
+// Eligibility is checked by the store BEFORE its limit (also in a read union).
+// Interleaving keeps this evidence visible when the packet budget trims tails.
+function diversifyContextHits(store: Store, terms: string[], ranked: RankedHit[], limit: number, anchors: string[]): RankedHit[] {
+  const slots = Math.min(2, Math.floor(limit / 4));
+  if (terms.length < 2 || slots <= 0) return ranked;
+  const recent = store.search(terms.join(" "), {
+    limit: slots, minimumShouldMatch: contextMinimumShouldMatch(terms.length),
+    anchorTerms: anchors,
+    focusOnly: true, subjectOnly: true, order: "recent",
+  }).filter(hit => matchesQuerySubject(hit.cell.tags.entities, terms));
+  const result = ranked.slice();
+  for (let i = 0; i < recent.length; i++) {
+    const hit = recent[i]!;
+    const existing = result.findIndex(row => row.cell.key === hit.cell.key);
+    const position = Math.min(1 + i * 4, result.length);
+    if (existing >= 0 && existing <= position) continue;
+    if (existing >= 0) result.splice(existing, 1);
+    result.splice(position, 0, {
+      ...hit, effectiveConfidence: hit.cell.scores.effective,
+      challenged: hit.cell.scores.effective < hit.cell.scores.conf * 0.5,
+      selection: "recent_subject",
+    });
+  }
+  return result.slice(0, limit);
+}
+
+function contextHits(store: Store, terms: string[], limit: number, anchors: string[]): SearchHit[] {
+  const options = { limit, minimumShouldMatch: contextMinimumShouldMatch(terms.length), anchorTerms: anchors };
+  const query = terms.join(" ");
+  if (terms.length > 1) {
+    const subjects = store.search(query, { ...options, subjectOnly: true })
+      .filter(hit => matchesQuerySubject(hit.cell.tags.entities, terms));
+    if (subjects.length > 0) {
+      // An explicitly named project beats another project's incidental use of
+      // its tool. Keep untagged evidence eligible rather than requiring every
+      // historical record to have been tagged correctly. Tags are a preference,
+      // not an explicit user filter: preserve a stronger lexical entry point
+      // when a shared tool name accidentally matches another cell's identity.
+      const lexical = store.search(query, options);
+      const untagged = lexical.filter(hit => hit.cell.tags.entities.length === 0);
+      const strongest = lexical[0];
+      const rescued = strongest && strongest.score > subjects[0]!.score
+        && !subjects.some(hit => hit.cell.key === strongest.cell.key)
+        && !untagged.some(hit => hit.cell.key === strongest.cell.key) ? [strongest] : [];
+      return [...subjects, ...untagged, ...rescued].sort((a, b) => b.score - a.score).slice(0, limit);
+    }
+  }
+  // A lone topic is especially vulnerable to incidental mentions in a large
+  // body (for example a program receipt mentioning the tool that produced it).
+  // Prefer explicit subject fields; preserve body-only lookup on a true miss.
+  if (terms.length === 1) {
+    const topic = terms[0]!;
+    const focused = store.search(topic, { ...options, limit: Math.max(limit, 30), focusOnly: true });
+    // Authored identity tags disambiguate a named subject from memories that
+    // mention using it. Compound entity names (e.g. Recall-Personal) retain
+    // their parent identity. Untagged corpora keep the lexical fallback.
+    const subjects = focused.filter(({ cell }) => cell.tags.entities.some(entity => {
+      const name = entity.normalize("NFKC").toLowerCase();
+      return name === topic || name.startsWith(`${topic}-`) || name.startsWith(`${topic} `);
+    }));
+    if (subjects.length > 0) return subjects.slice(0, limit);
+    if (focused.length > 0) return focused.slice(0, limit);
+  }
+  return store.search(query, options);
 }
 
 export function compileContext(
@@ -76,9 +151,12 @@ export function compileContext(
 ): ContextPacket {
   const limit = opts.limit ?? 10;
   const budget = Math.max(80, opts.budgetWords ?? 900);
+  const queryTerms = contextSearchTerms(objective);
+  const anchors = contextAnchorTerms(objective);
+  const minimumShouldMatch = contextMinimumShouldMatch(queryTerms.length);
 
   // Wide candidate pool: fetch 30 hits so fusion has room to reorder.
-  const wideHits = store.search(objective, { limit: 30 });
+  const wideHits = contextHits(store, queryTerms, 30, anchors);
   const allKeys = wideHits.map((h) => h.cell.key);
   const dm = degreeMap(store, allKeys);
   const candidates = wideHits.map((h) => ({
@@ -86,12 +164,12 @@ export function compileContext(
     bm25: h.score,
     degree: dm.get(h.cell.key) ?? 0,
   }));
-  const fusedHits: RankedHit[] = fuseCandidates(
+  const fusedHits: RankedHit[] = diversifyContextHits(store, queryTerms, fuseCandidates(
     candidates,
     limit,
     now,
-    { kindLexicalFactor: TASK_CONTEXT_KIND_FACTOR },
-  );
+    { kindLexicalFactor: TASK_CONTEXT_KIND_FACTOR, taskQuery: objective },
+  ), limit, anchors);
   const graphDepth = Math.max(0, Math.min(4, opts.graphDepth ?? 2));
   const walked = walkAuthoredGraph(store, fusedHits.map((hit) => hit.cell), graphDepth, Math.max(limit * 3, 12));
 
@@ -99,7 +177,9 @@ export function compileContext(
   const packet: ContextPacket = {
     objective: trimWords(objective, 40),
     compilerState: [
-      `retrieval=${stats.lexicalBackend}; query="${trimWords(objective, 24)}"; selected_cells=${fusedHits.length}; budget_words=${budget}`,
+      ...(opts.scope ? [`scope=${opts.scope}`] : []),
+      ...(anchors.length ? [`identifier_anchors=${anchors.join(",")}; match=any; graph_dependencies_may_expand_beyond_anchors=true`] : []),
+      `retrieval=${stats.lexicalBackend}; query="${trimWords(objective, 24)}"; query_terms=${queryTerms.length}; minimum_should_match=${minimumShouldMatch}; selected_cells=${fusedHits.length}; recent_subject_slots=${queryTerms.length >= 2 ? Math.max(0, Math.min(2, Math.floor(limit / 4))) : 0}; budget_words=${budget}`,
       `graph=cells:${stats.cells}, active:${stats.activeCells}, edges:${stats.edges}, indexed:${stats.indexedCells}`,
       `graph_walk=seeded:${fusedHits.length}, discovered:${walked.length}, depth:${graphDepth}; authored edges are the compile map`,
       "policy=ids-first; lexical hits are entry nodes; follow expansion_handles for exact fields",
@@ -121,25 +201,24 @@ export function compileContext(
     wordCount: 0,
   };
 
+  const programCoverage = discoverProgramCoverage(store, [...fusedHits.map(h => h.cell), ...walked.map(s => s.cell)]);
   const seenChallenges = new Set<string>();
   for (const hit of fusedHits) {
-    placeHit(packet, hit);
+    placeHit(packet, hit, now);
     pushUnique(packet.cellState, cellStateLine(store, hit.cell));
     pushUnique(packet.expansionHandles, hit.cell.key);
     if (opts.includeConflicts !== false) {
       surfaceIncomingChallenges(packet, store, hit.cell, seenChallenges);
     }
     surfaceDependencies(packet, store, hit.cell);
-    surfaceStandingPrograms(packet, store, hit.cell);
+    surfaceStandingPrograms(packet, store, hit.cell, programCoverage);
     surfaceTranslatedReferences(packet, store, hit.cell, {
       inlineReferenceValues: opts.inlineReferenceValues === true,
       includeReferenceParameters: opts.includeReferenceParameters === true,
     });
     // Surface challenged cells (effective < conf * 0.5) as low-trust, in
     // addition to the existing requiresReview / expiry checks.
-    surfaceLowTrust(packet, hit.cell, hit.challenged);
-    packet.wordCount = countPacketWords(packet);
-    if (packet.wordCount >= budget) break;
+    surfaceLowTrust(packet, hit.cell, now, hit.challenged);
   }
 
   // The lexical/fused result is only the doorway. Walk the incident authored
@@ -151,18 +230,22 @@ export function compileContext(
     pushUnique(packet.translatedReferences, step.path);
     pushUnique(packet.cellState, cellStateLine(store, step.cell));
     surfaceDependencies(packet, store, step.cell);
-    surfaceStandingPrograms(packet, store, step.cell);
+    surfaceStandingPrograms(packet, store, step.cell, programCoverage);
     surfaceTranslatedReferences(packet, store, step.cell, {
       inlineReferenceValues: opts.inlineReferenceValues === true,
       includeReferenceParameters: opts.includeReferenceParameters === true,
     });
-    surfaceLowTrust(packet, step.cell);
+    surfaceLowTrust(packet, step.cell, now);
   }
 
-  // Health signals run analyzeMemory ONCE per compile (not per hit). It is
-  // O(active pool) and acceptable at the current scale.
+  // Health is evaluated on this context, including incident challenges. No
+  // global scan or unrelated 1000-cell sampling window is needed.
   if (opts.includeHealth !== false) {
-    surfaceHealth(packet, store, now, seenChallenges, opts.includeNextActions !== false);
+    const contextKeys = new Set([
+      ...fusedHits.map((hit) => hit.cell.key),
+      ...walked.map((step) => step.cell.key),
+    ]);
+    surfaceHealth(packet, store, now, seenChallenges, opts.includeNextActions !== false, contextKeys);
   }
 
   if (opts.includeNextActions !== false && packet.suggestedNextActions.length === 0) {
@@ -240,7 +323,7 @@ function buildExpansionIndex(store: Store, keys: string[]): string[] {
     .sort((a, b) => rank(a.cell) - rank(b.cell))
     .map(({ key, cell }) =>
       cell
-        ? `${EXPANSION_CATEGORY[cell.kind]}: ${cell.handle} ${quoteString(trimWords(cell.title, 12))} [${key}]`
+        ? `${EXPANSION_CATEGORY[cell.kind]}: ${cell.handle} ${quoteString(trimWords(cell.title, 12))} updated(${cell.updatedAt.slice(0, 10)}) [${key}]`
         : key,
     );
 }
@@ -263,13 +346,15 @@ export function formatContextPacket(packet: ContextPacket): string {
     section("suggested_next_actions", packet.suggestedNextActions),
     section(
       "expansion_handles",
-      packet.expansionIndex.length > 0 ? packet.expansionIndex : packet.expansionHandles,
+      packet.expansionIndex,
     ),
   ].join("\n\n");
 }
 
-function placeHit(packet: ContextPacket, hit: SearchHit | RankedHit): void {
-  const line = `${renderMiniIndexLine(hit.cell, { expand: needsExpansion(hit.cell) })} score(${round2(hit.score)}) [${hit.cell.kind}:${hit.cell.key}]`;
+function placeHit(packet: ContextPacket, hit: SearchHit | RankedHit, now: Date): void {
+  const route = "selection" in hit && hit.selection === "recent_subject"
+    ? "via(recent_subject)" : `score(${round2(hit.score)})`;
+  const line = `${renderMiniIndexLine({ ...hit.cell, title: trimWords(hit.cell.title, 20) }, { expand: needsExpansion(hit.cell, now) })} updated(${hit.cell.updatedAt.slice(0, 10)}) ${route} [${hit.cell.kind}:${hit.cell.key}]`;
   switch (hit.cell.kind) {
     case "bel":
       pushUnique(packet.activeBeliefs, line);
@@ -348,21 +433,84 @@ function surfaceDependencies(packet: ContextPacket, store: Store, cell: Cell): v
 // Standing programs (R3): for each program key the cell records in
 // cell.programs, resolve the prg cell and, when it carries a valid spec, render
 // what it guards. paramsSummary shows the operation's salient tuning knobs.
-function surfaceStandingPrograms(packet: ContextPacket, store: Store, cell: Cell): void {
-  for (const programKey of cell.programs) {
-    const program = store.get(programKey);
-    if (!program || program.status !== "active" || program.kind !== "prg") continue;
-    let spec: ProgramSpec | undefined;
+function discoverProgramCoverage(store: Store, selected: Cell[]): Map<string, Cell[]> {
+  const coverage = new Map<string, Cell[]>();
+  if (selected.length === 0) return coverage;
+  const selectedKeys = new Set(selected.map(c => c.key));
+  // Discover using the executor's selection contract, without running it or
+  // attaching membership. Restrict federated programs to their owning graph.
+  let active: Cell[] | undefined;
+  const programs = store.activeByKind
+    ? store.activeByKind("prg")
+    : (active = store.active()).filter(cell => cell.kind === "prg");
+  if (programs.length === 0) return coverage;
+  const pool = () => active ??= store.active();
+  const scopedPools = new Map<string, Cell[]>();
+  for (const program of programs) {
     try {
-      spec = programSpecFromCell(program);
+      const spec = programSpecFromCell(program);
+      if (!spec) continue;
+      const colon = program.key.indexOf(":");
+      const prefix = colon < 0 ? "" : program.key.slice(0, colon + 1);
+      const inScope = (c: Cell) => !prefix || c.key.startsWith(prefix);
+      if (!selected.some(inScope)) continue;
+      const qualify = (key: string) => prefix && !key.includes(":") ? prefix + key : key;
+      const scopedPool = () => {
+        let cells = scopedPools.get(prefix);
+        if (!cells) {
+          cells = prefix && "activeInGraph" in store && typeof store.activeInGraph === "function"
+            ? store.activeInGraph(prefix.slice(0, -1)) as Cell[]
+            : pool().filter(inScope);
+          scopedPools.set(prefix, cells);
+        }
+        return cells;
+      };
+      const scoped = new Proxy(store, {
+        get(target, property) {
+          if (property === "active") return scopedPool;
+          if (property === "get" || property === "getByHandle") return (key: string) => {
+            const cell = target[property](qualify(key));
+            return cell && inScope(cell) ? cell : undefined;
+          };
+          if (property === "getHyperedge") return (key: string) => target.getHyperedge(qualify(key));
+          if (property === "search") return (query: string, opts: {limit?: number} = {}) =>
+            target.search(query, {...opts, limit: target.stats().activeCells}).filter(h => inScope(h.cell)).slice(0, opts.limit ?? 50);
+          const value = Reflect.get(target, property);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      for (const member of selectProgramMembers(scoped, program, spec)) {
+        if (!selectedKeys.has(member.key)) continue;
+        coverage.set(member.key, [...(coverage.get(member.key) ?? []), program]);
+      }
     } catch {
-      spec = undefined;
+      // An invalid historical program cannot break ordinary retrieval.
     }
+  }
+  return coverage;
+}
+
+function surfaceStandingPrograms(packet: ContextPacket, store: Store, cell: Cell, coverage: Map<string, Cell[]>): void {
+  const programs = [
+    ...(cell.kind === "prg" ? [cell] : []),
+    ...(coverage.get(cell.key) ?? []),
+    ...cell.programs.map(key => store.get(key)).filter((p): p is Cell => Boolean(p)),
+  ];
+  for (const program of programs) {
+    if (program.status !== "active" || program.kind !== "prg") continue;
+    const graphPrefix = program.key.includes(":") ? program.key.slice(0, program.key.indexOf(":") + 1) : "";
+    const programHandle = graphPrefix + program.handle;
+    if (packet.standingPrograms.some(line => line.includes(`[program:${programHandle}]`))) continue;
+    let spec: ProgramSpec | undefined;
+    try { spec = programSpecFromCell(program); } catch { continue; }
     if (!spec) continue;
-    pushUnique(
-      packet.standingPrograms,
-      `${spec.operation}${paramsSummary(spec)} guards "${trimWords(program.title, 8)}" covering ${cell.kind}:${cell.key} [program:${program.handle}]`,
-    );
+    const last = program.props.lastRun as {createdAt?: string; output?: {tripped?: boolean}} | undefined;
+    const state = last?.createdAt
+      ? `${last.output?.tripped === true ? "tripped" : "ran"}; last_run=${last.createdAt}`
+      : "never-run";
+    pushUnique(packet.standingPrograms,
+      `${spec.operation}${paramsSummary(spec)} guards "${trimWords(program.title, 8)}" covering ${cell.kind}:${cell.key} [program:${programHandle}] state=${state}`);
+    pushUnique(packet.expansionHandles, program.key);
   }
 }
 
@@ -461,8 +609,8 @@ function relationRank(relation: string): number {
   return idx === -1 ? TRANSLATED_RELATION_ORDER.length : idx;
 }
 
-// Health signals: run analyzeMemory once and merge its top findings into the
-// existing packet sections. Contradictions dedup against the same challenge-key
+// Health signals: analyze the selected context and merge its top findings into
+// the existing packet sections. Challenges dedup against the same challenge-key
 // set surfaceIncomingChallenges uses, so a health-sourced conflict never
 // duplicates one already surfaced from the graph walk.
 function surfaceHealth(
@@ -471,31 +619,40 @@ function surfaceHealth(
   now: Date,
   seenChallenges: Set<string>,
   includeNextActions: boolean,
+  contextKeys: Set<string>,
 ): void {
-  const report: MemoryHealthReport = analyzeMemory(store, now);
-  const pressured = report.beliefs.filter((b) => b.recommendation !== "trust").length;
+  const report = analyzeContext(store, contextKeys, now);
+  const beliefs = report.beliefs.filter(
+    (belief) => contextKeys.has(belief.key) && belief.recommendation !== "trust",
+  );
+  const challenges = report.contradictions.filter(
+    (finding) => contextKeys.has(finding.sourceKey) || contextKeys.has(finding.targetKey),
+  );
+  const contradictionCount = challenges.filter(finding => finding.relation === "contradicts").length;
+  const concernCount = challenges.length - contradictionCount;
+  const stale = report.stale.filter((finding) => contextKeys.has(finding.key));
   packet.compilerState.push(
-    `health=beliefs:${pressured}, contradictions:${report.contradictions.length}, stale:${report.stale.length}, warnings:${report.criticalWarnings.length}`,
+    `health=scope:context, beliefs:${beliefs.length}, contradictions:${contradictionCount}, concerns:${concernCount}, stale:${stale.length}`,
   );
 
-  for (const belief of report.beliefs.filter((b) => b.recommendation !== "trust").slice(0, 6)) {
+  for (const belief of beliefs.slice(0, 6)) {
     pushUnique(
       packet.activeBeliefs,
       `${trimWords(belief.title, 12)}: recommendation=${belief.recommendation}, confidence=${belief.conf}, contradiction=${belief.contradiction} [bel:${belief.key}]`,
     );
   }
 
-  for (const contradiction of report.contradictions.slice(0, 6)) {
-    const key = `${contradiction.relation}:${contradiction.sourceKey}->${contradiction.targetKey}`;
+  for (const challenge of challenges.slice(0, 6)) {
+    const key = `${challenge.relation}:${challenge.sourceKey}->${challenge.targetKey}`;
     if (seenChallenges.has(key)) continue;
     seenChallenges.add(key);
     pushUnique(
       packet.conflicts,
-      `${trimWords(contradiction.sourceTitle, 12)} ${contradiction.relation} ${trimWords(contradiction.targetTitle, 12)} [${key}]`,
+      `${trimWords(challenge.sourceTitle, 12)} ${challenge.relation} ${trimWords(challenge.targetTitle, 12)} [${key}]`,
     );
   }
 
-  for (const finding of report.stale.slice(0, 6)) {
+  for (const finding of stale.slice(0, 6)) {
     pushUnique(
       packet.staleOrLowTrust,
       `${trimWords(finding.title, 12)}: ${finding.reason}; severity=${finding.severity} [stale:${finding.key}]`,
@@ -503,26 +660,42 @@ function surfaceHealth(
   }
 
   if (includeNextActions) {
-    for (const action of report.nextActions.slice(0, 4)) {
-      pushUnique(packet.suggestedNextActions, action);
+    for (const action of challengeReviewActions(challenges, "context")) pushUnique(packet.suggestedNextActions, action);
+    const worstStale = stale[0];
+    if (worstStale) {
+      pushUnique(
+        packet.suggestedNextActions,
+        `Reverify ${stale.length} stale context cell(s), starting with ${worstStale.title} (${worstStale.key}, severity ${worstStale.severity}).`,
+      );
+    }
+    const topBelief = beliefs[0];
+    if (topBelief) {
+      pushUnique(
+        packet.suggestedNextActions,
+        `Reassess context belief "${topBelief.title}" (${topBelief.key}): recommendation is ${topBelief.recommendation}.`,
+      );
     }
   }
 }
 
-function surfaceLowTrust(packet: ContextPacket, cell: Cell, challenged?: boolean): void {
+function surfaceLowTrust(packet: ContextPacket, cell: Cell, now: Date, challenged?: boolean): void {
   const effectiveCollapsed = challenged ?? cell.scores.effective < cell.scores.conf * 0.5;
-  if (!needsExpansion(cell) && !effectiveCollapsed) return;
+  if (!needsExpansion(cell, now) && !effectiveCollapsed) return;
   const reasons = [
     cell.flags.requiresReview ? "requires_review" : "",
     effectiveCollapsed ? "effective_confidence_collapsed" : "",
-    cell.policy.reverifyAfter ? `reverify_after:${cell.policy.reverifyAfter}` : "",
-    cell.policy.expiresAt ? `expires_at:${cell.policy.expiresAt}` : "",
+    elapsed(cell.policy.reverifyAfter, now) ? `reverify_after:${cell.policy.reverifyAfter}` : "",
+    elapsed(cell.policy.expiresAt, now) ? `expires_at:${cell.policy.expiresAt}` : "",
   ].filter(Boolean);
   pushUnique(packet.staleOrLowTrust, `${cell.handle}: ${reasons.join(",")} [${cell.kind}:${cell.key}]`);
 }
 
-function needsExpansion(cell: Cell): boolean {
-  return cell.flags.requiresReview || Boolean(cell.policy.reverifyAfter || cell.policy.expiresAt);
+function elapsed(deadline: string | null | undefined, now: Date): boolean {
+  return Boolean(deadline && Date.parse(deadline) <= now.getTime());
+}
+
+function needsExpansion(cell: Cell, now: Date): boolean {
+  return cell.flags.requiresReview || elapsed(cell.policy.reverifyAfter, now) || elapsed(cell.policy.expiresAt, now);
 }
 
 // Hints teach the writer what kind of cell or edge fills a section that came
@@ -553,61 +726,41 @@ function pushUnique(lines: string[], line: string): void {
 }
 
 function trimPacket(packet: ContextPacket, budget: number): void {
-  // Trim order is load-bearing (legacy-verified): referenceParameters pops
-  // FIRST; conflicts is absent so it survives longest; standingPrograms is
-  // deliberately absent and is NEVER popped.
-  const sections: (keyof Pick<
-    ContextPacket,
-    | "referenceParameters"
-    | "cellState"
-    | "translatedReferences"
-    | "relevantMemory"
-    | "activeBeliefs"
-    | "tasks"
-    | "risks"
-    | "dependencies"
-    | "staleOrLowTrust"
-    | "suggestedNextActions"
-    | "expansionIndex"
-  >)[] = [
-    "referenceParameters",
-    "cellState",
-    "translatedReferences",
-    "relevantMemory",
-    "activeBeliefs",
-    "tasks",
-    "risks",
-    "dependencies",
-    "staleOrLowTrust",
-    "suggestedNextActions",
-    "expansionIndex",
-  ];
+  // Discard redundant detail and graph fanout before primary retrieval rows.
+  // The raw key list remains a complete traversal map; the rendered index is
+  // independently budgeted. Conflict, risk, stale, and program routes survive.
+  const detail = ["referenceParameters", "cellState", "translatedReferences"] as const;
+  const primary = ["relevantMemory", "activeBeliefs", "tasks"] as const;
+  const expansionRank = (line: string) => packet.expansionHandles.findIndex(key => line.endsWith(`[${key}]`));
   while (countPacketWords(packet) > budget) {
-    const key = sections.find((name) => packet[name].length > 1);
-    if (!key) break;
-    packet[key].pop();
+    const extra = detail.find(name => packet[name].length > 0);
+    if (extra) { packet[extra].pop(); continue; }
+    if (packet.expansionIndex.length > 0) {
+      // Rendering groups by kind, but trimming must use retrieval/traversal
+      // priority, not privilege whichever category happens to render first.
+      const last = packet.expansionIndex.reduce((worst, line, i, lines) =>
+        expansionRank(line) > expansionRank(lines[worst]!) ? i : worst, 0);
+      packet.expansionIndex.splice(last, 1);
+      continue;
+    }
+    if (packet.suggestedNextActions.length > 0) { packet.suggestedNextActions.pop(); continue; }
+    const removableDependency = packet.dependencies.map(line => !/\[(superseded|annexed)\]/.test(line)).lastIndexOf(true);
+    if (removableDependency >= 0) { packet.dependencies.splice(removableDependency, 1); continue; }
+    const row = primary.find(name => packet[name].length > 1);
+    if (row) { packet[row].pop(); continue; }
+    break;
+  }
+  if (countPacketWords(packet) > budget) {
+    // A tiny budget can be smaller than even the audit skeleton, or required
+    // warnings alone. Report the exception; never claim a false word count.
+    packet.compilerState.push("budget_overflow_words=0; protected_routes_preserved=true");
+    packet.compilerState[packet.compilerState.length - 1] = `budget_overflow_words=${countPacketWords(packet) - budget}; protected_routes_preserved=true`;
   }
   packet.wordCount = countPacketWords(packet);
 }
 
 function countPacketWords(packet: ContextPacket): number {
-  return [
-    packet.objective,
-    ...packet.compilerState,
-    ...packet.relevantMemory,
-    ...packet.activeBeliefs,
-    ...packet.conflicts,
-    ...packet.dependencies,
-    ...packet.risks,
-    ...packet.tasks,
-    ...packet.cellState,
-    ...packet.standingPrograms,
-    ...packet.translatedReferences,
-    ...packet.referenceParameters,
-    ...packet.staleOrLowTrust,
-    ...packet.suggestedNextActions,
-    ...(packet.expansionIndex.length > 0 ? packet.expansionIndex : packet.expansionHandles),
-  ].reduce((sum, line) => sum + countWords(line), 0);
+  return countWords(formatContextPacket(packet));
 }
 
 function countWords(value: string): number {

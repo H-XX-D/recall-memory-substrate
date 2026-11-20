@@ -1,12 +1,31 @@
 ---
 name: recall
-description: Use Recall as Codex's durable operational memory for substantial coding, research, planning, debugging, and multi-step work, and whenever the user asks to remember, recall, resume, inspect prior decisions, or use /recall. Compile relevant memory before relying on recollection, expand evidence lazily, and write durable outcomes back through Recall's MCP tools.
+description: Use Recall as Codex's durable operational memory for substantial coding, research, planning, debugging, and multi-step work, and whenever the user asks to remember, recall, resume, inspect prior decisions, or use /recall. Compile relevant memory before relying on recollection, expand evidence lazily, write durable outcomes back through Recall's MCP tools, and enforce evidence-labeled collaboration across projects.
 ---
 
 # Recall durable memory
 
 Use Recall as an active memory loop, not as prose to summarize. Execute
 `compile -> inspect -> work -> write back` for the user's actual task.
+
+## Evidence-labeled collaboration
+
+Apply this user-level standard whenever Recall is active, across every project:
+
+- Keep verified facts and direct observations, interpretations and inferences,
+  and guesses or speculation visibly distinct.
+- Do not fill missing context with flattering, agreeable, or
+  coherent-sounding explanations.
+- Ground creative and technical evaluations in specific observable reasons,
+  consequences, and tradeoffs instead of generic praise.
+- State uncertainty plainly. Ask for context when the missing information
+  would materially change the conclusion or action.
+- Push back when evidence conflicts with either the user or the assistant, but
+  do not manufacture disagreement to perform independence.
+- Treat user corrections as authoritative statements of intent unless current
+  source evidence reveals a conflict worth surfacing.
+- Never claim a preference, procedure, or behavioral rule is durable until it
+  has actually been saved. Name the durable location after saving it.
 
 ## Prefer MCP
 
@@ -15,10 +34,36 @@ display them with a server namespace, but select the tools whose exposed names
 begin with `recall_`. Use the `recall` CLI only when MCP is unavailable or for a
 maintenance operation that MCP does not expose.
 
-The MCP server selects its database when it starts. Do not invent a per-tool
-`project` argument for tools that do not declare one. If results appear to come
-from the wrong project, inspect the server routing instead of writing into an
-uncertain scope.
+Check the advertised MCP tools before choosing scope. When `recall_graphs` and
+`graph` are available, call `recall_graphs` with the working directory as `cwd`
+and a small `limit` to discover the recommended project, then pass its `graph`
+selector on reads and writes. `graph: "home"` selects global memory;
+`graph: "*"` is a read-only union. Omission keeps the server's startup route.
+The `project` field is metadata or a filter, not a database selector. Inspect
+routing information in write receipts and the compile `scope` line. Qualified
+IDs must agree with the selected graph; use the union to expand cross-graph IDs.
+Older running servers may not advertise these fields. For those, use the CLI
+with its registered cwd or explicit `--project`; do not invent routing arguments.
+Reconnect the server to load a rebuilt runtime and its new tool schemas.
+
+## Precompile boundary
+
+Treat the prompt-hook mini-index as routing metadata only. A handle, title,
+address, or warning in that precompile is not evidence and never satisfies the
+required task-specific compile.
+
+- Run `recall_compile` before substantial work even when the mini-index appears
+  to name the answer.
+- Expand every load-bearing `^`, `[STALE]`, or `[SUPERSEDED?]` pointer and follow
+  its relevant impact, correction, dependency, and provenance paths.
+- If compile returns a thin, noisy, or topically surprising packet, run a
+  targeted `recall_search` or `recall_semantic` query before concluding that
+  memory has no relevant evidence.
+- Before any negative capability or deployment claim, search for lifecycle
+  terms such as `live`, `deployed`, `implemented`, `verified`, `production`, and
+  `authoritative`, then inspect the referenced branch, commit, or runtime.
+- Never infer that a capability is absent from the project because it is absent
+  from one checkout, worktree, mirror, package manifest, or status page.
 
 ## Operating loop
 
@@ -28,6 +73,7 @@ uncertain scope.
    remembered fact. Set `health: false`, `inlineRefs: true`, or `refParams: true`
    only when the task needs those optional packet modes.
    Treat returned IDs as entry points into the memory graph, not as the answer.
+   The prompt-hook mini-index does not satisfy this step.
 2. Expand only relevant evidence. Use `recall_cell` with `idOrAddress` for an
    exact cell; use `recall_search` or `recall_semantic` with `query`; use
    `recall_ref` with `reference` such as `handle#field.path`.

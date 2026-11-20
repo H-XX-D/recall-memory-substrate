@@ -3,7 +3,7 @@
 // selectField from resolve. Task 13 adds store-backed resolution.
 
 import type { Cell, Store } from "./types.js";
-import { selectField } from "./resolve.js";
+import { cellFieldPath, selectField } from "./resolve.js";
 import { resolveCell } from "./cell-context.js";
 
 export interface ParsedCellReference {
@@ -105,7 +105,7 @@ export function cellProjection(cell: Cell): Record<string, unknown> {
 // selectCellPath: walk a dot-path into a cell's projected fields.
 // Delegates fully to resolve.selectField; does not reimplement the walk.
 export function selectCellPath(cell: Cell, path: string): unknown {
-  return selectField(cellProjection(cell), path.split("."));
+  return selectField(cellProjection(cell), cellFieldPath(path.split(".")));
 }
 
 // Store-backed resolution (Task 13).
@@ -127,7 +127,7 @@ export function resolveCellReference(reference: string, store: Store): ResolvedC
   let canonical: string = targetId;
   let handle: string | undefined;
   try {
-    const resolved = resolveCell(store, targetId);
+    const resolved = resolveCell(store, parsed.target);
     cell = resolved ?? null;
     if (cell !== null) {
       canonical = cell.key;

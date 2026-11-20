@@ -12,6 +12,7 @@ export function neighborMass(
   let challengeMass = 0;
   for (const link of store.neighbors(key)) {
     if (link.direction !== "in") continue; // evidence points at this cell
+    if (link.cell.status !== "active" || link.cell.key === key) continue;
     const w = link.edge.weight; // signed: supports +, contradicts/concerns -
     const eff = link.cell.scores.effective;
     if (w > 0) supportMass += w * eff;

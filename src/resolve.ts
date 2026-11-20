@@ -10,3 +10,10 @@ export function selectField(obj: unknown, names: string[]): unknown {
   }
   return cur;
 }
+
+// The documented content.* expansion handles address the flat v5 content
+// fields. Keep this alias narrow; other paths retain their exact meaning.
+export function cellFieldPath(names: string[]): string[] {
+  return names[0] === "content" && ["title", "summary", "body"].includes(names[1] ?? "")
+    ? names.slice(1) : names;
+}

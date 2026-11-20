@@ -4,7 +4,8 @@ import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { SqliteStore, contentKey, searchTerms } from "./store.js";
+import { SqliteStore, contentKey } from "./store.js";
+import { searchTerms } from "./retrieval.js";
 import { buildCell } from "./build.js";
 
 function tempDbDir(): string {
@@ -99,6 +100,35 @@ test("search returns active lexical hits from the store backend", () => {
   store.close();
 });
 
+test("search minimumShouldMatch rejects one-token red herrings without changing plain search", () => {
+  const store = new SqliteStore(":memory:");
+  store.put(buildCell({ kind: "ver", title: "Windows CI ready for review", body: "jobs green", confidence: 0.8 }, { key: "noise" }));
+  store.put(buildCell({ kind: "obs", title: "Prompt review found unrelated information", body: "mini-index relevance leak", confidence: 0.8 }, { key: "relevant" }));
+
+  const query = "review the review what wrong seems like a fuck ton of unrelated information is getting thru";
+  assert.ok(store.search(query).some((hit) => hit.cell.key === "noise"), "plain search remains high recall");
+  const strict = store.search(query, { minimumShouldMatch: 3 });
+  assert.deepEqual(strict.map((hit) => hit.cell.key), ["relevant"]);
+  assert.equal(strict[0]!.backend, store.lexicalBackend(), "FTS coverage must not silently degrade to LIKE");
+  store.close();
+});
+
+test("LIKE fallback applies the same coverage gate over searchable content only", () => {
+  const store = new SqliteStore(":memory:");
+  (store as unknown as { ftsEnabled: boolean }).ftsEnabled = false;
+  store.put(buildCell({ kind: "ver", title: "Windows CI ready for review", body: "all jobs green", confidence: 0.8 }, { key: "noise" }));
+  store.put(buildCell({ kind: "obs", title: "Prompt review admits unrelated information", body: "selection leak", confidence: 0.8 }, { key: "relevant" }));
+
+  const query = "review wrong unrelated information";
+  assert.deepEqual(
+    store.search(query, { minimumShouldMatch: 2 }).map((hit) => hit.cell.key),
+    ["relevant"],
+  );
+  // Schema/default metadata is not searchable content on the fallback path.
+  assert.deepEqual(store.search("private active", { minimumShouldMatch: 2 }), []);
+  store.close();
+});
+
 // Golden regression: store.search must return identical hit keys after swapping
 // the private ftsMatchQuery helper to use buildFtsMatchQuery from retrieval.ts.
 test("golden: store.search returns same hits before and after buildFtsMatchQuery swap", () => {
@@ -133,6 +163,7 @@ test("searchTerms keeps Unicode letters and digits so non-ASCII queries survive"
   assert.ok(searchTerms("py-sym:foo_bar").includes("py-sym:foo_bar"));
   // ASCII-only input tokenizes exactly as before
   assert.deepEqual(searchTerms("watchdog tripwire"), ["watchdog", "tripwire"]);
+  assert.deepEqual(searchTerms("watchdog WATCHDOG tripwire"), ["watchdog", "tripwire"]);
 });
 
 test("store.search retrieves non-ASCII content by its own term", () => {

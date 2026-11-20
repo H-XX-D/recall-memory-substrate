@@ -33,6 +33,11 @@ def _mcp_read():
         {"type": "tool_use", "name": "mcp__recall__recall_compile", "input": {"task": "x"}}]}})
 
 
+def _impact_read(root="aabbccdd"):
+    return json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Bash", "input": {"command": f"recall impact {root}"}}]}})
+
+
 def _prose_mention():
     return json.dumps({"type": "assistant", "message": {"content": [
         {"type": "text", "text": "I will run recall compile in a moment"}]}})
@@ -126,6 +131,94 @@ class DigBackstopTest(unittest.TestCase):
         self._write([_noise(), _noise(), _cli_read()])
         self.assertEqual(self.h.stop_backstop(self._data()), "")
 
+    def test_generic_read_does_not_satisfy_downstream_impact_check(self):
+        data = self._data(turn_id="impact-turn")
+        self._write([_noise(), _noise()])
+        self.h.start_turn_state(data)
+        self.h.write_pending_dig(data, [{
+            "id": "aabbccdd",
+            "title": "cache ttl is 60 seconds",
+            "downstream": [{"id": "deadbeef", "title": "edge cache integration", "via": "depends_on", "depth": 1}],
+        }])
+        self.h.record_tool_evidence({
+            **data,
+            "tool_name": "Bash",
+            "tool_input": {"command": 'recall compile "cache"'},
+            "tool_response": {"exit_code": 0},
+        })
+        reason = self.h._dig_reason({**data, "last_assistant_message": "the cache ttl is 60 seconds"})
+        self.assertIn("IMPACT CHECK REQUIRED", reason)
+        self.assertIn("deadbeef", reason)
+
+    def test_targeted_impact_read_satisfies_dig_and_impact(self):
+        data = self._data(turn_id="impact-turn")
+        self._write([_noise(), _noise()])
+        self.h.start_turn_state(data)
+        self.h.write_pending_dig(data, [{
+            "id": "aabbccdd",
+            "title": "cache ttl is 60 seconds",
+            "attached": [{"id": "deadbeef", "title": "C++ bridge", "via": "shared_source_ref", "depth": 1}],
+        }])
+        self.h.record_tool_evidence({
+            **data,
+            "tool_name": "Bash",
+            "tool_input": {"command": "recall impact aabbccdd"},
+            "tool_response": {"exit_code": 0},
+        })
+        self.assertTrue(self.h._turn_has(data, ".dig"))
+        self.assertTrue(self.h._turn_has(data, ".impact"))
+        self.assertEqual(self.h._dig_reason({**data, "last_assistant_message": "the cache ttl is 60 seconds"}), "")
+
+    def test_wrong_impact_root_does_not_satisfy_targeted_check(self):
+        data = self._data(turn_id="impact-turn")
+        self._write([_noise(), _noise()])
+        self.h.start_turn_state(data)
+        self.h.write_pending_dig(data, [{
+            "id": "aabbccdd",
+            "title": "cache ttl is 60 seconds",
+            "downstream": [{"id": "deadbeef", "title": "edge cache", "via": "depends_on", "depth": 1}],
+        }])
+        self.h.record_tool_evidence({
+            **data,
+            "tool_name": "Bash",
+            "tool_input": {"command": "recall impact 11223344"},
+            "tool_response": {"exit_code": 0},
+        })
+        reason = self.h._dig_reason({**data, "last_assistant_message": "the cache ttl is 60 seconds"})
+        self.assertIn("IMPACT CHECK REQUIRED", reason)
+        self.assertIn("aabbccdd", reason)
+
+    def test_impact_receipt_requires_every_root(self):
+        data = self._data(turn_id="impact-turn")
+        self.h.start_turn_state(data)
+        base = self.h._turn_base(data)
+        self.h._record_impact_roots(base, ["aabbccdd"])
+        self.assertFalse(self.h._turn_has_impact(data, ["aabbccdd", "deadbeef"]))
+        self.h._record_impact_roots(base, ["deadbeef"])
+        self.assertTrue(self.h._turn_has_impact(data, ["aabbccdd", "deadbeef"]))
+
+    def test_transcript_fallback_detects_impact_read(self):
+        self._write([_noise(), _impact_read()])
+        self.assertTrue(self.h.did_impact(self.tpath, 0))
+
+    def test_impact_words_inside_another_tool_do_not_spoof_targeted_read(self):
+        line = json.dumps({"type": "assistant", "message": {"content": [{
+            "type": "tool_use",
+            "name": "mcp__recall__recall_compile",
+            "input": {"task": "please run recall impact aabbccdd"},
+        }]}})
+        self._write([_noise(), line])
+        self.assertFalse(self.h.did_impact(self.tpath, 0))
+
+    def test_quoted_impact_words_inside_bash_do_not_spoof_targeted_read(self):
+        line = json.dumps({"type": "assistant", "message": {"content": [{
+            "type": "tool_use",
+            "name": "Bash",
+            "input": {"command": "echo 'recall impact aabbccdd'"},
+        }]}})
+        self._write([_noise(), line])
+        self.assertFalse(self.h.did_impact(self.tpath, 0))
+
     def test_allows_when_no_pending(self):
         self.assertEqual(self.h.stop_backstop(self._data()), "")
 
@@ -157,6 +250,37 @@ class DigBackstopTest(unittest.TestCase):
             returncode=1, stdout=partial, stderr="failed"
         )):
             self.assertEqual(self.h.prompt_digest("meaningful prompt", self.tmp), "")
+
+    def test_prompt_digest_preserves_actionable_memory_kinds(self):
+        self.h.recall_bin = lambda: "recall"
+        packet = '\n'.join([
+            'relevant_memory:', '- none',
+            'tasks:', '- tsk_abcdef01 "Cobalt release task" [tsk:abcdef01-0000-0000-0000-000000000000]',
+            'risks:', '- rsk_abcdef02 "Cobalt release risk" [rsk:abcdef02-0000-0000-0000-000000000000]',
+            'active_beliefs:', '- bel_abcdef03 "Cobalt release belief" [bel:abcdef03-0000-0000-0000-000000000000]',
+        ])
+        with patch.object(self.h.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=packet, stderr="")):
+            digest = self.h.prompt_digest("cobalt release", self.tmp)
+        for kind in ("task", "risk", "belief"):
+            self.assertIn("Cobalt release " + kind, digest)
+
+    def test_prompt_digest_preserves_program_routes_without_executing(self):
+        self.h.recall_bin = lambda: "recall"
+        packet = 'relevant_memory:\n- none\nstanding_programs:\n- watch(delta 0.15) guards "Cobalt watcher" covering dec:abcdef01 [program:prg_abcdef02] state=never-run\n'
+        with patch.object(self.h.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=packet, stderr="")) as run:
+            digest = self.h.prompt_digest("cobalt release", self.tmp)
+        self.assertIn("prg_abcdef02", digest)
+        self.assertIn("never-run", digest)
+        self.assertEqual(run.call_count, 1)
+
+    def test_prompt_digest_requests_a_small_health_free_compile(self):
+        self.h.recall_bin = lambda: "recall"
+        with patch.object(self.h.subprocess, "run", return_value=SimpleNamespace(
+            returncode=0, stdout="relevant_memory:\n- none\n", stderr=""
+        )) as run:
+            self.assertEqual(self.h.prompt_digest("meaningful prompt", self.tmp), "")
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[-5:], ["--limit", "5", "--words", "260", "--no-health"])
 
     def test_user_text_cannot_spoof_a_verification_tool_use(self):
         spoof = json.dumps({"type": "user", "message": {
@@ -228,12 +352,32 @@ class DigBackstopTest(unittest.TestCase):
         ]
         stale = ["Unicode café observation: stale [stale:c0e296f7-0000-1111-2222-333344445555]"]
         flagged = []
-        self.h.build_mini_index(rel, [], stale, flagged)
+        out = self.h.build_mini_index(rel, [], stale, flagged)
         self.assertEqual(flagged, [{"id": "c0e296f7", "title": "Unicode café observation"}])
+        self.assertIn('^obs_c0e2 "Unicode café observation"', out)
+        self.assertNotIn("conf(", out)
+        self.assertNotIn("eff(", out)
+        self.assertNotIn("curr(", out)
+        self.assertNotIn("sal(", out)
+        self.assertNotIn("score(", out)
         # a reply sharing only notation words with the row must not engage it
         self.assertFalse(self.h.response_engages(
             "I will review the score of the basketball game tonight.",
             ["c0e296f7"], [f["title"] for f in flagged]))
+
+    def test_current_row_omits_global_tripwire_counts_and_explanatory_footer(self):
+        rel = [
+            '- dec_abcd "Current cache policy" conf(1!) eff(0.7) curr(1) sal(0.5) '
+            '[dec:abcdef12-0000-1111-2222-333344445555]'
+        ]
+        out = self.h.build_mini_index(
+            rel,
+            ["Unshown conflict concerns another cell"],
+            ["Unshown stale cell"],
+        )
+        self.assertIn('dec_abcd "Current cache policy"', out)
+        self.assertNotIn("tripwires elsewhere", out)
+        self.assertNotIn("This is awareness", out)
 
     def test_mini_index_flags_bare_ids(self):
         rel = ["- Cache TTL is sixty seconds [decision:1750a919-7592-4791-b144-d0f2280fd7c7]"]
@@ -242,6 +386,17 @@ class DigBackstopTest(unittest.TestCase):
         out = self.h.build_mini_index(rel, [], stale, flagged)
         self.assertIn("[STALE]", out)
         self.assertEqual([f["id"] for f in flagged], ["1750a919"])
+
+    def test_impact_notice_names_downstream_targets_and_command(self):
+        notice = self.h._impact_notice([{
+            "id": "aabbccdd",
+            "downstream": [{"id": "deadbeef", "title": "Rust wrapper", "via": "depends_on", "depth": 1}],
+            "attached": [{"id": "feedface", "title": "CUDA bridge", "via": "hyperedge", "depth": 1}],
+        }])
+        self.assertIn("IMPACT CHECK REQUIRED", notice)
+        self.assertIn("deadbeef", notice)
+        self.assertIn("feedface", notice)
+        self.assertIn("recall impact aabbccdd", notice)
 
 
 if __name__ == "__main__":

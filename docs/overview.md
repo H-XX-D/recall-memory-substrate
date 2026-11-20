@@ -47,11 +47,21 @@ The accepted result is the full cell; the complete proposal field list is in [cl
 
 ## The gate argues back
 
-Every write enters through this one gate. It validates the schema, deduplicates identical content, rejects edges pointing at cells that do not exist, applies confidence attenuation when a claim is stated more strongly than its evidence supports, and processes supersede chains. There is no path around it except restoring a portable archive.
+Every write enters through this one gate. It validates the schema, deduplicates identical content, rejects edges pointing at cells that do not exist, applies confidence attenuation when a claim is stated more strongly than its evidence supports, and processes supersede chains. An explicit supersession of an active record takes precedence over text deduplication, so metadata-only corrections retain their replacement and lineage. There is no path around it except restoring a portable archive.
+
+Import adapters keep their unchanged-content policy: exact imported duplicates
+are skipped before tag-based supersessions are applied, in both dry run and
+apply mode. An unchanged reimport cannot retire an existing fact by its tags.
+
+Every relationship accepts a full cell ID or an unambiguous handle and stores the full ID. A handle collision requires the caller to provide the full ID. Evidence mass comes from active incoming sources; self-links contribute no mass. Superseding an evidence source immediately refreshes confidence on its former direct targets, with deeper propagation handled by operator ticks.
+
+Actor calibration uses explicit outcomes from active `ver` cells marked `checked`, `tested`, or `external`, linked by `supports` or `contradicts`. Silence and supersession alone leave correctness unresolved. Conflicting verification leaves an outcome unresolved as well. Calibration remains neutral until three resolved outcomes are available. This is a graph-based heuristic whose quality depends on the recorded verification, rather than independent proof of a claim's truth.
 
 Credential patterns get flagged, not blocked: a write whose text looks like a key or token is accepted, automatically marked `sensitivity: secret`, and answered with a warning naming the token type and field. A `public` write carrying personal data (an email address, a phone number) is downgraded to `private` the same way. The gate is a tripwire, not encryption; the durable protection is the safety practices below.
 
 ### Safety practices
+
+SQLite admission commits the new cell, authored edges, lexical and semantic indexes, supersessions, bundle memberships and affected confidence scores in one transaction. A failed step rolls back the entire admission. Embedding providers run before the write lock; validation and deduplication are checked again inside it. Individual writes and index rebuilds also remain atomic. Custom stores can expose the optional synchronous `Store.atomic` capability; otherwise their admission retains the store's existing write guarantees. Connections wait up to five seconds for short competing writes before returning a lock error; stable active-cell ordering is explicit, independent of SQLite's query plan.
 
 Recall stores are plain SQLite files. Everything a cell carries, including anything flagged secret, is stored in readable text on your disk. Three habits keep that safe:
 
@@ -73,12 +83,12 @@ recall admit --json observation.json
 
 This time `attenuations` is empty and `conf` stays 0.9. The `edges` array previews the Structure section below: this observation now supports the decision, which raises the decision's effective confidence.
 
-Guidance is computed against the store at admit time and never persisted. Now that related cells exist, admitting a similar cell without edges (say a belief, "WAL checkpoints stall under heavy write load", which lands as `bel_7711`) comes back with `candidateEdges`, each naming a target, a suggested relation, and a reason:
+Guidance is computed against the store at admit time and never persisted. Now that related cells exist, admitting a similar cell without edges (say a belief, "WAL checkpoints stall under heavy write load", which lands as `bel_7711`) comes back with `candidateEdges`, each naming a target and a reason to inspect it. Similarity alone leaves the relation undetermined:
 
 ```json
 "candidateEdges": [
   { "handle": "obs_faec", "title": "WAL mode kept readers unblocked during bulk import",
-    "relation": "supports", "reason": "related active cell; a supports edge records why they belong together" } ]
+    "relation": null, "reason": "related active cell; inspect before choosing a relationship" } ]
 ```
 
 Guidance can also carry a `kindHint` when an observation or decision reads like an open task, an unconfirmed claim, or a risk. Program suggestions run by default and flag what deserves ongoing monitoring; each suggestion is a ready-to-admit `prg` proposal, and nothing is ever created automatically (`--no-suggest-programs`, `suggestPrograms: false` on the MCP tool, or `RECALL_SUGGEST_PROGRAMS=0` opts out). `--no-guidance` omits the block entirely. The suggestion thresholds and the full guidance contract are in [cli.md](cli.md) (Writing) and [mcp.md](mcp.md) (recall_write).
@@ -87,7 +97,18 @@ Guidance can also carry a `kindHint` when an observation or decision reads like 
 
 Reading is navigation, not a blob. Three engines combine: lexical search (SQLite FTS5 with BM25 ranking), semantic search (cosine similarity over embeddings computed automatically on admission), and subgraph filters (kind, project, topics, entities, time, with AND semantics).
 
-Compile is the primary read surface: it takes a task description and a word budget and produces a context packet, ranked by BM25 fused with graph degree, effective confidence, and recency. The packet groups results into sections (relevant memory, active beliefs, conflicts, dependencies, risks, tasks, cell state, standing programs, translated references, stale or low-trust items, suggested next actions) and closes with an ids-first expansion index, so nothing has to be expanded blind. `--limit` caps the cell count and `--no-health` drops the health summary. Expand a handle from the packet with `cell show`, or address one field of it with a `handle#field` reference. `recall diff` reports what changed in a window (new cells, updates, supersede events, new hyperedges); its `--summary` rendering is exactly what the assistant session hook injects at session start (see [integrations.md](integrations.md)).
+Task packets preserve explicit identifiers, numeric issue/instance cues, and
+source filenames beyond the eight-term ranking window. A literal match for at
+least one named identifier is required before seed limits; graph dependencies
+can still lead beyond it. Bare quantities and years are not assumed to be IDs.
+References with checked/tested/external provenance and source links keep their
+ordinary lexical weight. Visible record update dates support history inspection,
+but do not determine when a claim was valid. Finding a record is a retrieval
+check; answering correctly also requires expanding and interpreting the evidence.
+
+Compile is the primary read surface: it takes a task description and a word budget and produces a context packet. A context-only intent pass removes procedural/rating filler and Recall operating instructions while preserving Recall as an explicit task subject. Single-topic tasks prefer matches in handles, titles, tags, and summaries, use authored entity tags within that candidate pool to disambiguate the subject, and fall back to bodies on a true miss. The canonical Unicode tokenizer removes stopwords and duplicates before a distinct-term coverage gate; qualifying cells enter BM25, graph-degree, effective-confidence, and recency fusion and seed authored-edge traversal. Imported code-symbol observations receive a lexical discount for ordinary tasks; explicit symbol/file lookups retain their ranking. Vague prompts with no concrete anchors return a loud miss, and plain search stays broad.
+
+Health checks inspect the selected cells and their incident evidence directly rather than scanning every graph and filtering a global sample. Standing-program discovery enumerates programs by kind and loads selector pools only from their owning graph. Future deadlines alone do not mark a memory stale. The packet groups primary memories, beliefs, conflicts, dependencies, risks, tasks, and program routes, with optional state/detail and a categorized expansion index. The word count includes the entire rendered text. Trimming removes redundant detail and secondary index entries before primary results; protected warnings and program routes survive, with explicit `budget_overflow_words` if they cannot fit. `--limit` caps selected lexical seeds and `--no-health` omits the health summary. Expand any retained key with `cell show`, or address one field with `handle#field`. `recall diff` reports what changed in a window; its `--summary` rendering supplies the session-start activity view (see [integrations.md](integrations.md)).
 
 ```sh
 recall search "WAL"
@@ -194,7 +215,7 @@ recall operate list
 
 ## Maintenance and health
 
-Two audits watch the store itself. The eval suite runs search and compile smoke checks plus structural invariants (every edge target resolves, scores stay in bounds, dependency edges stay acyclic, handles and key prefixes resolve). The health engine analyzes belief pressure, staleness, contradictions, dangling edges, and provenance concentration. Both record their runs in ledgers, and `--derive` admits the result as a witness cell (the health witness is bucketed to one per day).
+Two audits watch the store itself. The eval suite runs search and compile smoke checks plus structural invariants (every edge target resolves, scores stay in bounds, dependency edges stay acyclic, handles and key prefixes resolve). The health engine examines all active cells for belief pressure, staleness, authored contradictions, operational concerns, unresolved edges, and provenance concentration. It distinguishes missing targets from ambiguous handles without guessing or changing the graph. A concern is not a claim that its target is false. Context packets keep their health checks scoped to the selected records and show separate contradiction and concern counts. Both audits record their runs in ledgers, and `--derive` admits the result as a witness cell (the health witness is bucketed to one per day).
 
 `recall maintain` composes the full upkeep pass: operator tick, eval run, daily health witness, and semantic indexing of any unindexed cells. Every leg is idempotent, so the pass is safe at any frequency; `--all-graphs` covers the home graph and every registered project in one invocation. `service install` writes a launchd agent (or prints an equivalent crontab line on other platforms) that runs the pass on a timer; scheduling detail is in [integrations.md](integrations.md).
 

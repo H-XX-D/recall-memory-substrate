@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { buildFtsMatchQuery, searchTerms, fuseCandidates, TASK_CONTEXT_KIND_FACTOR, type MalLexicalCandidate, degreeMap } from "./retrieval.js";
+import { buildFtsMatchQuery, searchTerms, contextSearchTerms, contextMinimumShouldMatch, fuseCandidates, TASK_CONTEXT_KIND_FACTOR, type MalLexicalCandidate, degreeMap } from "./retrieval.js";
 import { buildCell } from "./build.js";
 import { SqliteStore } from "./store.js";
 
@@ -39,6 +39,10 @@ describe("buildFtsMatchQuery", () => {
     assert.ok(result.includes(" OR "), `expected OR join, got: ${result}`);
   });
 
+  it("deduplicates terms before building MATCH so repetition cannot inflate BM25", () => {
+    assert.equal(buildFtsMatchQuery(["review", "REVIEW", "review"]), '"review"');
+  });
+
   it("escapes internal double-quote characters", () => {
     const result = buildFtsMatchQuery(['say "hello"']);
     assert.ok(result !== null);
@@ -53,12 +57,11 @@ describe("buildFtsMatchQuery", () => {
 });
 
 describe("searchTerms", () => {
-  it("splits on whitespace and preserves original casing", () => {
+  it("normalizes casing and drops stopwords", () => {
     const result = searchTerms("The quick BROWN fox");
-    // 'The' is dropped (stopword), rest preserved in original casing
     assert.ok(!result.includes("The"), "should drop stopword 'The'");
     assert.ok(result.includes("quick"), "should include 'quick'");
-    assert.ok(result.includes("BROWN"), "should preserve uppercase 'BROWN'");
+    assert.ok(result.includes("brown"), "should normalize uppercase terms");
     assert.ok(result.includes("fox"), "should include 'fox'");
   });
 
@@ -93,6 +96,59 @@ describe("searchTerms", () => {
   it("handles query with only stopwords", () => {
     const result = searchTerms("the a an is");
     assert.deepEqual(result, []);
+  });
+
+  it("deduplicates and removes stopwords before the eight-term cap", () => {
+    assert.deepEqual(
+      searchTerms("review the review what wrong seems like a fuck ton of unrelated information is getting thru"),
+      ["review", "wrong", "seems", "like", "fuck", "ton", "unrelated", "information"],
+    );
+  });
+
+  it("splits punctuation while preserving symbol-style tokens", () => {
+    assert.deepEqual(searchTerms("make it 10/10 py-sym:foo_bar"), ["make", "10", "py-sym:foo_bar"]);
+  });
+});
+
+describe("contextSearchTerms", () => {
+  it("turns vague procedural and rating prompts into a loud miss", () => {
+    assert.deepEqual(contextSearchTerms("test it out"), []);
+    assert.deepEqual(contextSearchTerms("test it again"), []);
+    assert.deepEqual(contextSearchTerms("make it 10/10"), []);
+    assert.deepEqual(contextSearchTerms("can you review using Recall"), []);
+    assert.deepEqual(contextSearchTerms("use Recall to review"), []);
+    assert.deepEqual(contextSearchTerms("review with Recall"), []);
+  });
+
+  it("keeps concrete intent after removing procedural filler", () => {
+    assert.deepEqual(contextSearchTerms("please test retrieval behavior"), ["retrieval", "behavior"]);
+    assert.deepEqual(
+      contextSearchTerms("review the review what wrong seems like a fuck ton of unrelated information is getting thru"),
+      ["unrelated", "information"],
+    );
+  });
+
+  it("preserves concrete symbols and issue-like identifiers", () => {
+    assert.deepEqual(contextSearchTerms("zircon"), ["zircon"]);
+    assert.deepEqual(contextSearchTerms("PR 43"), ["pr", "43"]);
+    assert.deepEqual(contextSearchTerms("test py-sym:foo_bar"), ["py-sym:foo_bar"]);
+  });
+
+  it("preserves Recall when it is the task subject rather than an operating instruction", () => {
+    assert.deepEqual(contextSearchTerms("review Recall impact traversal"), ["recall", "impact", "traversal"]);
+    assert.deepEqual(contextSearchTerms("test Recall retrieval behavior"), ["recall", "retrieval", "behavior"]);
+    assert.deepEqual(contextSearchTerms("i want you to improve recall"), ["recall"]);
+  });
+});
+
+describe("contextMinimumShouldMatch", () => {
+  it("requires distinct coverage without breaking single-symbol lookup", () => {
+    assert.equal(contextMinimumShouldMatch(0), 0);
+    assert.equal(contextMinimumShouldMatch(1), 1);
+    assert.equal(contextMinimumShouldMatch(2), 2);
+    assert.equal(contextMinimumShouldMatch(5), 2);
+    assert.equal(contextMinimumShouldMatch(6), 3);
+    assert.equal(contextMinimumShouldMatch(8), 3);
   });
 });
 

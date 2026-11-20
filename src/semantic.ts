@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import type { Cell, Store } from "./types.js";
+import type { Cell, SemanticVector, Store } from "./types.js";
+import { contextSearchTerms } from "./retrieval.js";
 
 export interface EmbeddingRecord {
   backend: string;
@@ -153,11 +154,14 @@ export function semanticSearch(
   store: Store,
   opts?: { limit?: number; minScore?: number }
 ): SemanticHit[] {
-  const limit = opts?.limit ?? 10;
+  const limit = Math.floor(opts?.limit ?? 10);
+  if (!Number.isFinite(limit) || limit <= 0) return [];
+  if (contextSearchTerms(query).length === 0) return [];
   const minScore = opts?.minScore ?? 0;
 
   const qRec = embedTextRecord(query);
   const qv = qRec.vector;
+  if (!qv.some(value => value !== 0)) return [];
   const queryBackend = qRec.backend;
 
   const ids = store.listSemanticVectorIds();
@@ -166,7 +170,7 @@ export function semanticSearch(
   for (const id of ids) {
     const vec = store.getSemanticVector(id);
     if (!vec) continue;
-    if (vec.dims !== qv.length) continue;
+    if (vec.backend !== queryBackend || vec.dims !== qv.length) continue;
     const score = cosine(qv, vec.vector);
     if (score < minScore) continue;
     candidates.push({ id, score });
@@ -177,28 +181,35 @@ export function semanticSearch(
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   });
 
-  const top = candidates.slice(0, limit);
   const hits: SemanticHit[] = [];
 
-  for (const { id, score } of top) {
+  for (const { id, score } of candidates) {
     const cell = store.get(id);
-    if (!cell) continue;
+    if (!cell || cell.status !== "active") continue;
     hits.push({ cell, score, backend: queryBackend });
+    if (hits.length >= limit) break;
   }
 
   return hits;
 }
 
-export function indexCell(cell: Cell, store: Store): void {
+/** Prepare outside the write transaction: an HTTP provider may take seconds. */
+export function embeddingForCell(cell: Cell): SemanticVector {
   const text = textForEmbedding([cell.title, cell.summary, cell.body, ...cell.tags.topics, ...cell.tags.entities]);
-  const rec = embedTextRecord(text);
-  store.putSemanticVector({
+  const rec = cell.policy.sensitivity === "secret"
+    ? { backend: "hash:v1", dims: DEFAULT_DIMS, vector: hashEmbedding(text) }
+    : embedTextRecord(text);
+  return {
     nodeId: cell.key,
     backend: rec.backend,
     dims: rec.dims,
     vector: rec.vector,
     indexedAt: new Date().toISOString(),
-  });
+  };
+}
+
+export function indexCell(cell: Cell, store: Store): void {
+  store.putSemanticVector(embeddingForCell(cell));
 }
 
 // Reindexes cells into the semantic vector table. With onlyMissing, cells

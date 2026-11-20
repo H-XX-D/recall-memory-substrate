@@ -11,13 +11,14 @@ import type {
   LexicalBackend,
   NeighborLink,
   Relation,
+  SearchOptions,
   SearchHit,
   SemanticVector,
   Store,
   StoreStats,
 } from "./types.js";
 import { openDb, type Db } from "./db.js";
-import { buildFtsMatchQuery } from "./retrieval.js";
+import { buildFtsMatchQuery, matchesIdentifierAnchors, matchesQuerySubject, normalizeIdentifierAnchors, searchTerms } from "./retrieval.js";
 import { salienceBump } from "./scores.js";
 import { normalizeHyperedgeMembers } from "./hyperedges.js";
 import type { ProgramRun } from "./programs.js";
@@ -28,20 +29,6 @@ import type { OperatorRun } from "./operator.js";
 // so it is safe to store and index (it is a content key, not derived graph state).
 export function contentKey(kind: string, title: string): string {
   return `${kind}:${title.trim().toLowerCase().replace(/\s+/g, " ")}`;
-}
-
-export function searchTerms(query: string): string[] {
-  // Split on any non-word char while keeping Unicode letters/digits (\p{L}\p{N})
-  // so non-ASCII queries (Cyrillic, Greek, CJK, accented Latin) survive to the
-  // FTS MATCH. The porter unicode61 index already tokenizes this content; an
-  // ASCII-only split here (the prior [^a-z0-9_:-]) silently dropped every
-  // non-ASCII character and made that content unretrievable by its own term.
-  // The _:- class is kept so symbol tokens like py-sym:foo_bar stay intact.
-  return query
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}_:-]+/gu)
-    .filter((term) => term.length > 1)
-    .slice(0, 8);
 }
 
 interface CellRow {
@@ -121,34 +108,77 @@ interface OperatorRunRow {
   created_at: string;
 }
 
+export class AmbiguousHandleError extends Error {
+  constructor(handle: string) {
+    super(`ambiguous cell handle: ${handle}; use a full cell ID`);
+    this.name = "AmbiguousHandleError";
+  }
+}
+
 export class SqliteStore implements Store {
   private db: Db;
   private ftsEnabled: boolean;
+  private transactionDepth = 0;
 
   constructor(readonly path = ":memory:") {
     this.db = openDb(path);
+    this.db.function("recall_query_subject", { deterministic: true }, (entities, terms) =>
+      Number(matchesQuerySubject(JSON.parse(String(entities ?? "[]")), JSON.parse(String(terms)))),
+    );
+    this.db.function("recall_identifier_match", { deterministic: true }, (json, anchors) => {
+      const cell = JSON.parse(String(json)) as Cell;
+      return Number(matchesIdentifierAnchors(
+        [cell.handle, cell.title, indexTags(cell), cell.summary ?? "", cell.body],
+        JSON.parse(String(anchors)),
+      ));
+    });
     this.ftsEnabled = this.ensureFts();
   }
 
   put(cell: Cell): void {
     const { edgesOut, ...rest } = cell; // edges go to their own table, not the blob
     const json = JSON.stringify(rest);
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO cells (key, handle, kind, content_key, status, json)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      )
-      .run(cell.key, cell.handle, cell.kind, contentKey(cell.kind, cell.title), cell.status, json);
+    this.atomic(() => {
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO cells (key, handle, kind, content_key, status, json)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(cell.key, cell.handle, cell.kind, contentKey(cell.kind, cell.title), cell.status, json);
 
-    this.db.prepare(`DELETE FROM edges WHERE source = ?`).run(cell.key);
-    const ins = this.db.prepare(
-      `INSERT OR REPLACE INTO edges (source, relation, target, weight) VALUES (?, ?, ?, ?)`,
-    );
-    for (const e of edgesOut) {
-      ins.run(e.source, e.relation, e.target, e.weight);
+      this.db.prepare(`DELETE FROM edges WHERE source = ?`).run(cell.key);
+      const ins = this.db.prepare(
+        `INSERT OR REPLACE INTO edges (source, relation, target, weight) VALUES (?, ?, ?, ?)`,
+      );
+      for (const e of edgesOut) {
+        ins.run(e.source, e.relation, e.target, e.weight);
+      }
+
+      this.indexCell(cell);
+    });
+  }
+
+  // Reserve the writer before any read so a concurrent WAL writer cannot make
+  // a later read-to-write upgrade fail. Nested puts compose via savepoints.
+  atomic<T>(run: () => T): T {
+    const outer = this.transactionDepth === 0;
+    const savepoint = `recall_write_${this.transactionDepth}`;
+    this.db.exec(outer ? "BEGIN IMMEDIATE" : `SAVEPOINT ${savepoint}`);
+    this.transactionDepth += 1;
+    try {
+      const result = run();
+      this.db.exec(outer ? "COMMIT" : `RELEASE ${savepoint}`);
+      return result;
+    } catch (error) {
+      if (outer) this.db.exec("ROLLBACK");
+      else {
+        this.db.exec(`ROLLBACK TO ${savepoint}`);
+        this.db.exec(`RELEASE ${savepoint}`);
+      }
+      throw error;
+    } finally {
+      this.transactionDepth -= 1;
     }
-
-    this.indexCell(cell);
   }
 
   // Retrieval bump: the one place salience accumulates. A genuine single-cell
@@ -178,10 +208,11 @@ export class SqliteStore implements Store {
   }
 
   getByHandle(handle: string): Cell | undefined {
-    const row = this.db
-      .prepare(`SELECT key, json FROM cells WHERE handle = ?`)
-      .get(handle) as CellRow | undefined;
-    return row ? this.hydrate(row) : undefined;
+    const rows = this.db
+      .prepare(`SELECT key, json FROM cells WHERE handle = ? LIMIT 2`)
+      .all(handle) as unknown as CellRow[];
+    if (rows.length > 1) throw new AmbiguousHandleError(handle);
+    return rows[0] ? this.hydrate(rows[0]) : undefined;
   }
 
   all(): Cell[] {
@@ -189,11 +220,23 @@ export class SqliteStore implements Store {
     return rows.map((r) => this.hydrate(r));
   }
 
+  findByKeyPrefix(prefix: string, limit = 2): Cell[] {
+    const rows = this.db.prepare("SELECT key, json FROM cells WHERE key >= ? AND key < ? ORDER BY key LIMIT ?")
+      .all(prefix, `${prefix}\uffff`, limit) as unknown as CellRow[];
+    return rows.map(row => this.hydrate(row));
+  }
+
   active(): Cell[] {
     const rows = this.db
-      .prepare(`SELECT key, json FROM cells WHERE status = 'active'`)
+      .prepare(`SELECT key, json FROM cells WHERE status = 'active' ORDER BY rowid`)
       .all() as unknown as CellRow[];
     return rows.map((r) => this.hydrate(r));
+  }
+
+  activeByKind(kind: Kind): Cell[] {
+    const rows = this.db.prepare("SELECT key, json FROM cells WHERE status = 'active' AND kind = ? ORDER BY rowid")
+      .all(kind) as unknown as CellRow[];
+    return rows.map(row => this.hydrate(row));
   }
 
   // Temporal query pushed down to the indexed created_at generated column: no
@@ -460,24 +503,41 @@ export class SqliteStore implements Store {
     return rows.map((r) => this.hydrateOperatorRun(r));
   }
 
-  search(query: string, opts: { limit?: number } = {}): SearchHit[] {
+  search(query: string, opts: SearchOptions = {}): SearchHit[] {
     const limit = opts.limit ?? 10;
     const terms = searchTerms(query);
     if (limit <= 0 || terms.length === 0) return [];
+    const requestedMinimum = Number.isFinite(opts.minimumShouldMatch)
+      ? Math.trunc(opts.minimumShouldMatch!)
+      : 1;
+    const minimumShouldMatch = Math.max(
+      1,
+      Math.min(terms.length, requestedMinimum),
+    );
+    const subjectWhere = opts.subjectOnly
+      ? " AND recall_query_subject(json_extract(cells.json, '$.tags.entities'), ?) = 1" : "";
+    const subjectParams = opts.subjectOnly ? [JSON.stringify(terms)] : [];
+    const anchors = normalizeIdentifierAnchors(opts.anchorTerms ?? []);
+    const anchorWhere = anchors.length ? " AND recall_identifier_match(cells.json, ?) = 1" : "";
+    const anchorParams = anchors.length ? [JSON.stringify(anchors)] : [];
     if (this.ftsEnabled) {
-      const match = buildFtsMatchQuery(terms);
+      const baseMatch = this.ftsMatch(terms, opts.focusOnly);
+      const anchorMatch = this.ftsMatch(anchors, false);
+      const match = baseMatch && anchorMatch ? `(${baseMatch}) AND (${anchorMatch})` : baseMatch;
       if (match) {
         try {
-          const rows = this.db
-            .prepare(
-              `SELECT cells.key, cells.json, bm25(cells_fts, 4.0, 3.0, 2.0, 1.0, 1.0) AS rank
-               FROM cells_fts
-               JOIN cells ON cells.key = cells_fts.key
-               WHERE cells_fts MATCH ? AND cells.status = 'active'
-               ORDER BY rank ASC
-               LIMIT ?`,
-            )
-            .all(match, limit) as unknown as FtsRow[];
+          const rows = minimumShouldMatch === 1
+            ? this.db
+              .prepare(
+                `SELECT cells.key, cells.json, bm25(cells_fts, 0.0, 4.0, 3.0, 2.0, 1.0, 1.0) AS rank
+                 FROM cells_fts
+                 JOIN cells ON cells.key = cells_fts.key
+                 WHERE cells_fts MATCH ? AND cells.status = 'active'${subjectWhere}${anchorWhere}
+                 ORDER BY ${opts.order === "recent" ? "cells.updated_at DESC," : ""} rank ASC, cells.key ASC
+                 LIMIT ?`,
+              )
+              .all(match, ...subjectParams, ...anchorParams, limit) as unknown as FtsRow[]
+            : this.searchFtsWithCoverage(terms, match, minimumShouldMatch, limit, opts);
           return rows.map((row) => ({
             cell: this.hydrate(row),
             score: Math.max(0, -row.rank),
@@ -488,7 +548,7 @@ export class SqliteStore implements Store {
         }
       }
     }
-    return this.searchLike(terms, limit);
+    return this.searchLike(terms, minimumShouldMatch, limit, opts);
   }
 
   lexicalBackend(): LexicalBackend {
@@ -580,15 +640,17 @@ export class SqliteStore implements Store {
   }
 
   private rebuildFts(): void {
-    this.db.exec("DELETE FROM cells_fts");
-    const rows = this.db.prepare(`SELECT key, json FROM cells`).all() as unknown as CellRow[];
-    const insert = this.db.prepare(
-      `INSERT INTO cells_fts (key, handle, title, tags, summary, body) VALUES (?, ?, ?, ?, ?, ?)`,
-    );
-    for (const row of rows) {
-      const cell = this.hydrate(row);
-      insert.run(cell.key, cell.handle, cell.title, indexTags(cell), cell.summary ?? "", cell.body);
-    }
+    this.atomic(() => {
+      this.db.exec("DELETE FROM cells_fts");
+      const rows = this.db.prepare(`SELECT key, json FROM cells`).all() as unknown as CellRow[];
+      const insert = this.db.prepare(
+        `INSERT INTO cells_fts (key, handle, title, tags, summary, body) VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      for (const row of rows) {
+        const cell = this.hydrate(row);
+        insert.run(cell.key, cell.handle, cell.title, indexTags(cell), cell.summary ?? "", cell.body);
+      }
+    });
   }
 
   private indexCell(cell: Cell): void {
@@ -601,28 +663,90 @@ export class SqliteStore implements Store {
       .run(cell.key, cell.handle, cell.title, indexTags(cell), cell.summary ?? "", cell.body);
   }
 
-  private searchLike(terms: string[], limit: number): SearchHit[] {
+  private ftsMatch(terms: string[], focusOnly = false): string | null {
+    const query = buildFtsMatchQuery(terms);
+    return query && focusOnly ? `{handle title tags summary} : (${query})` : query;
+  }
+
+  private searchFtsWithCoverage(
+    terms: string[],
+    match: string,
+    minimumShouldMatch: number,
+    limit: number,
+    opts: SearchOptions,
+  ): FtsRow[] {
+    const branches = terms.map(
+      (_, index) => `SELECT key, ${index} AS term_index FROM cells_fts WHERE cells_fts MATCH ?`,
+    );
+    const termQueries = terms.map((term) => this.ftsMatch([term], opts.focusOnly)!);
+    const subjectWhere = opts.subjectOnly
+      ? " AND recall_query_subject(json_extract(cells.json, '$.tags.entities'), ?) = 1" : "";
+    const subjectParams = opts.subjectOnly ? [JSON.stringify(terms)] : [];
+    const anchors = normalizeIdentifierAnchors(opts.anchorTerms ?? []);
+    const anchorWhere = anchors.length ? " AND recall_identifier_match(cells.json, ?) = 1" : "";
+    const anchorParams = anchors.length ? [JSON.stringify(anchors)] : [];
+    return this.db
+      .prepare(
+        `WITH term_hits AS (${branches.join(" UNION ALL ")}),
+              eligible AS (
+                SELECT key
+                FROM term_hits
+                GROUP BY key
+                HAVING COUNT(DISTINCT term_index) >= ?
+              )
+         SELECT cells.key, cells.json, bm25(cells_fts, 0.0, 4.0, 3.0, 2.0, 1.0, 1.0) AS rank
+         FROM cells_fts
+         JOIN eligible ON eligible.key = cells_fts.key
+         JOIN cells ON cells.key = cells_fts.key
+         WHERE cells_fts MATCH ? AND cells.status = 'active'${subjectWhere}${anchorWhere}
+         ORDER BY ${opts.order === "recent" ? "cells.updated_at DESC," : ""} rank ASC, cells.key ASC
+         LIMIT ?`,
+      )
+      .all(...termQueries, minimumShouldMatch, match, ...subjectParams, ...anchorParams, limit) as unknown as FtsRow[];
+  }
+
+  private searchLike(terms: string[], minimumShouldMatch: number, limit: number, opts: SearchOptions): SearchHit[] {
     if (terms.length === 0) return [];
-    const clauses = terms
-      .map(() => `(handle LIKE ? ESCAPE '\\' OR json LIKE ? ESCAPE '\\')`)
-      .join(" OR ");
-    const score = terms
-      .map(() => `(CASE WHEN handle LIKE ? ESCAPE '\\' THEN 3 WHEN json LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END)`)
+    const fields = [
+      "handle",
+      "json_extract(json, '$.title')",
+      "json_extract(json, '$.tags')",
+      "json_extract(json, '$.summary')",
+      ...(opts.focusOnly ? [] : ["json_extract(json, '$.body')"]),
+    ];
+    const termMatch = `(${fields.map((field) => `${field} LIKE ? ESCAPE '\\'`).join(" OR ")})`;
+    const coverage = terms
+      .map(() => `(CASE WHEN ${termMatch} THEN 1 ELSE 0 END)`)
       .join(" + ");
-    const clauseParams = terms.flatMap((term) => {
+    const score = terms
+      .map(() => `(CASE
+        WHEN handle LIKE ? ESCAPE '\\' THEN 4
+        WHEN json_extract(json, '$.title') LIKE ? ESCAPE '\\' THEN 3
+        WHEN json_extract(json, '$.tags') LIKE ? ESCAPE '\\' THEN 2
+        WHEN json_extract(json, '$.summary') LIKE ? ESCAPE '\\' THEN 1
+        WHEN json_extract(json, '$.body') LIKE ? ESCAPE '\\' THEN 1
+        ELSE 0 END)`)
+      .join(" + ");
+    const matchParams = terms.flatMap((term) => {
       const pattern = `%${escapeLike(term)}%`;
-      return [pattern, pattern];
+      return fields.map(() => pattern);
     });
-    const scoreParams = [...clauseParams];
+    const scoreParams = terms.flatMap(term => Array(5).fill(`%${escapeLike(term)}%`));
+    const subjectWhere = opts.subjectOnly
+      ? " AND recall_query_subject(json_extract(cells.json, '$.tags.entities'), ?) = 1" : "";
+    const subjectParams = opts.subjectOnly ? [JSON.stringify(terms)] : [];
+    const anchors = normalizeIdentifierAnchors(opts.anchorTerms ?? []);
+    const anchorWhere = anchors.length ? " AND recall_identifier_match(json, ?) = 1" : "";
+    const anchorParams = anchors.length ? [JSON.stringify(anchors)] : [];
     const rows = this.db
       .prepare(
         `SELECT key, json, (${score}) AS rank
          FROM cells
-         WHERE status = 'active' AND (${clauses})
-         ORDER BY rank DESC, key ASC
+         WHERE status = 'active' AND (${coverage}) >= ?${subjectWhere}${anchorWhere}
+         ORDER BY ${opts.order === "recent" ? "updated_at DESC," : ""} rank DESC, key ASC
          LIMIT ?`,
       )
-      .all(...scoreParams, ...clauseParams, limit) as unknown as FtsRow[];
+      .all(...scoreParams, ...matchParams, minimumShouldMatch, ...subjectParams, ...anchorParams, limit) as unknown as FtsRow[];
     return rows.map((row) => ({
       cell: this.hydrate(row),
       score: row.rank,

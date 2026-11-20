@@ -220,19 +220,19 @@ export function importItems(
       continue;
     }
 
+    // Imports infer supersessions from source tags. An unchanged imported
+    // fact remains a no-op in both modes; it must not turn those inferred
+    // edges into an explicit correction through the admission gate.
+    const kind = proposal.kind as Kind;
+    const dupCandidate = store.findByContentKey(kind, contentKey(kind, proposal.title));
+    if (dupCandidate && dupCandidate.body === proposal.body) {
+      skipped += 1;
+      result.push({ ref: item.ref, action: "skip", reason: `content-duplicate of ${dupCandidate.key}` });
+      fingerprintsThisBatch.add(item.fingerprint);
+      continue;
+    }
+
     if (!apply) {
-      // Predict admission's content dedup without giving admit a store: a
-      // storeless admit call would let the placeholder `dry-run:<ref>`
-      // supersede targets reach store-aware edge resolution, which must
-      // never happen in dry-run. Probe findByContentKey directly instead.
-      const kind = proposal.kind as Kind;
-      const dupCandidate = store.findByContentKey(kind, contentKey(kind, proposal.title));
-      if (dupCandidate && dupCandidate.body === proposal.body) {
-        skipped += 1;
-        result.push({ ref: item.ref, action: "skip", reason: `content-duplicate of ${dupCandidate.key}` });
-        fingerprintsThisBatch.add(item.fingerprint);
-        continue;
-      }
       if (priorKeys.length > 0) {
         superseded += 1;
         result.push({ ref: item.ref, action: "supersede", supersedes: priorKeys });

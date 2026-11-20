@@ -23,7 +23,7 @@ test("initialize returns protocol version and server info", () => {
   store.close();
 });
 
-test("tools/list returns exactly the twenty-tool surface", () => {
+test("tools/list returns exactly the twenty-one-tool surface", () => {
   const store = new SqliteStore(":memory:");
   const res = handleMcpRequest(req("tools/list"), store)?.result as any;
   assert.deepEqual(res.tools.map((t: any) => t.name), [
@@ -47,6 +47,7 @@ test("tools/list returns exactly the twenty-tool surface", () => {
     "recall_deltas",
     "recall_health",
     "recall_storage",
+    "recall_graphs",
   ]);
   store.close();
 });
@@ -106,8 +107,8 @@ test("a notification (no id) yields no response", () => {
   store.close();
 });
 
-test("TOOLS is the twenty-tool surface", () => {
-  assert.equal(TOOLS.length, 20);
+test("TOOLS is the twenty-one-tool surface", () => {
+  assert.equal(TOOLS.length, 21);
 });
 
 test("recall_semantic returns JSON hits with key/handle/title/score/backend", () => {
@@ -693,13 +694,13 @@ test("recall_compile health:false suppresses the health compilerState line", () 
     name: "recall_compile",
     arguments: { task: "compile fragile" },
   }), store)?.result as any;
-  assert.match(withHealth.content[0].text, /health=beliefs:/);
+  assert.match(withHealth.content[0].text, /health=scope:context, beliefs:/);
 
   const withoutHealth = handleMcpRequest(req("tools/call", {
     name: "recall_compile",
     arguments: { task: "compile fragile", health: false },
   }), store)?.result as any;
-  assert.ok(!/health=beliefs:/.test(withoutHealth.content[0].text), "health:false should suppress the health line");
+  assert.ok(!/health=scope:context/.test(withoutHealth.content[0].text), "health:false should suppress the health line");
   store.close();
 });
 
@@ -843,4 +844,13 @@ test("recall_storage returns the storage stats report, mirroring recall_status's
   assert.equal(report.maximumCell.title, "mcp storage decision");
   assert.equal(typeof report.averageCellBytes, "number");
   store.close();
+});
+
+test("a nullable measurement advertised by the ordinary write tool means no measurement", () => {
+  const store = new SqliteStore();
+  try {
+    const r = callText(handleMcpRequest(req("tools/call", { name: "recall_write", arguments: { kind: "obs", title: "No numeric measurement", body: "Qualitative observation", confidence: 0.6, value: null } }), store));
+    assert.equal(r.accepted, true);
+    assert.equal(store.get(r.id)?.value, undefined);
+  } finally { store.close(); }
 });

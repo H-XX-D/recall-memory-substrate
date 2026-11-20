@@ -16,8 +16,8 @@ import { screenFindings, attenuateConfidence } from "./firewall.js";
 import { buildCell } from "./build.js";
 import { effectiveConfidence } from "./scores.js";
 import { neighborMass } from "./mass.js";
-import { contentKey, SqliteStore } from "./store.js";
-import { indexCell } from "./semantic.js";
+import { AmbiguousHandleError, contentKey, SqliteStore } from "./store.js";
+import { embeddingForCell } from "./semantic.js";
 import type { AdmissionResult, Store, ValidationIssue, WriteProposal } from "./types.js";
 
 export interface AdmitContext {
@@ -104,6 +104,10 @@ export function admit(
     );
   }
   const relWarnings: string[] = [];
+  const accepted = (): AdmissionResult => ({
+    accepted: true, cell, issues: [],
+    warnings: [...screenWarnings, ...att.warnings, ...relWarnings], attenuations,
+  });
 
   // R2: with a store, run the relational layer. Without one, behaves as R1.
   if (ctx.store) {
@@ -112,137 +116,152 @@ export function admit(
     // Every edge target must resolve to a cell (the new cell counts; its own key
     // is not stored yet at check time). A dangling evidence target is rejected
     // here, not silently dropped, so it cannot leave the trust surface inert.
-    const unresolved: ValidationIssue[] = [];
-    cell.edgesOut.forEach((e, i) => {
-      if (e.target === cell.key) return;
-      if (store.get(e.target) || store.getByHandle(e.target)) return;
-      unresolved.push({
-        path: `edges[${i}].target`,
-        message: `edge target does not resolve to a cell: ${e.target}`,
-      });
-    });
-    // Bundle memberships resolve like edge targets: a program must be an
-    // existing prg cell, a hyperedge must already exist. Dangling memberships
-    // reject rather than silently dropping, same contract as edges.
-    const watchingPrograms: string[] = [];
-    (proposal.programs ?? []).forEach((target, i) => {
-      const t = store.get(target) ?? store.getByHandle(target);
-      if (!t || t.kind !== "prg") {
-        unresolved.push({
-          path: `programs[${i}]`,
-          message: `program target does not resolve to a prg cell: ${target}`,
-        });
-        return;
-      }
-      if (!watchingPrograms.includes(t.key)) watchingPrograms.push(t.key);
-    });
-    (proposal.hyperedges ?? []).forEach((h, i) => {
-      if (!store.getHyperedge(h.id)) {
-        unresolved.push({
-          path: `hyperedges[${i}].id`,
-          message: `hyperedge does not exist: ${h.id}`,
-        });
-      }
-    });
-    if (unresolved.length > 0) {
-      return { accepted: false, issues: unresolved, warnings: [...screenWarnings, ...att.warnings], attenuations };
-    }
-    cell.programs = watchingPrograms;
-
-    // Dedup: an identical active cell (same kind+title+body) is a no-op.
-    const dup = store.findByContentKey(cell.kind, contentKey(cell.kind, cell.title));
-    if (dup && dup.body === cell.body) {
-      return {
-        accepted: true,
-        cell: dup,
-        issues: [],
-        warnings: [...screenWarnings, ...att.warnings, "deduplicated: identical active cell exists"],
-        attenuations,
+    const checkRelationsAndDedup = (): AdmissionResult | undefined => {
+      const unresolved: ValidationIssue[] = [];
+      const resolveTarget = (target: string, path: string) => {
+        try { return store.get(target) ?? store.getByHandle(target); }
+        catch (error) {
+          if (!(error instanceof AmbiguousHandleError)) throw error;
+          unresolved.push({ path, message: error.message });
+          return undefined;
+        }
       };
-    }
-
-    store.put(cell); // store first so the new cell's edges exist for the walks
-
-    // Join declared hyperedges: append this cell as a member (next ordinal)
-    // unless it already belongs. Resolution above guarantees existence.
-    for (const h of proposal.hyperedges ?? []) {
-      const bundle = store.getHyperedge(h.id)!;
-      if (bundle.members.some((m) => m.key === cell.key)) continue;
-      const ordinal = bundle.members.reduce((max, m) => Math.max(max, m.ordinal), -1) + 1;
-      bundle.members.push({
-        key: cell.key,
-        role: h.role ?? "member",
-        ordinal,
-        ...(h.weight !== undefined ? { weight: h.weight } : {}),
+      cell.edgesOut.forEach((e, i) => {
+        const target = e.target === cell.key ? cell : resolveTarget(e.target, `edges[${i}].target`);
+        if (target) {
+          e.target = target.key;
+          if (target.key === cell.key && e.relation === "supersedes") {
+            unresolved.push({ path: `edges[${i}].target`, message: "a cell cannot supersede itself" });
+          }
+          return;
+        }
+        unresolved.push({
+          path: `edges[${i}].target`,
+          message: `edge target does not resolve to a cell: ${e.target}`,
+        });
       });
-      store.putHyperedge(bundle);
-    }
-
-    // Supersede: an explicit supersedes edge demotes its target and extends lineage.
-    // Targets resolve by key or handle (the validator above accepts both); the
-    // stored edge target is normalized to the full key so lineage and any later
-    // resolution stay key-canonical.
-    for (const e of cell.edgesOut) {
-      if (e.relation !== "supersedes") continue;
-      const t = store.get(e.target) ?? store.getByHandle(e.target);
-      if (!t) continue;
-      e.target = t.key;
-      if (t.status === "active") {
-        t.status = "superseded";
-        store.put(t);
-        if (!cell.lineage.includes(t.key)) cell.lineage.unshift(t.key);
-      }
-    }
-
-    // depends_on is inert in the score walks by design, but a dependency that is
-    // no longer active means this cell rests on a retracted foundation. Non-blocking
-    // warning: the write still stands, the caller is told what it leaned on.
-    for (const e of cell.edgesOut) {
-      if (e.relation !== "depends_on") continue;
-      const t = store.get(e.target) ?? store.getByHandle(e.target);
-      if (t && t.status !== "active") {
-        relWarnings.push(`depends_on target is ${t.status}: ${t.key}`);
-      }
-    }
-
-    // Recompute every evidential target's effective: contradiction pressure
-    // sinks them, corroboration lifts them, now that this cell points at them.
-    for (const e of cell.edgesOut) {
-      if (e.weight === 0) continue;
-      const t = store.get(e.target);
-      if (!t) continue;
-      const m = neighborMass(store, t.key);
-      t.scores.effective = effectiveConfidence({
-        stated: t.scores.conf,
-        calibration: t.scores.actorCalibration,
-        supportMass: m.supportMass,
-        challengeMass: m.challengeMass,
+      // Bundle memberships resolve like edge targets: a program must be an
+      // existing prg cell, a hyperedge must already exist. Dangling memberships
+      // reject rather than silently dropping, same contract as edges.
+      const watchingPrograms: string[] = [];
+      (proposal.programs ?? []).forEach((target, i) => {
+        const t = resolveTarget(target, `programs[${i}]`);
+        if (!t || t.kind !== "prg") {
+          unresolved.push({
+            path: `programs[${i}]`,
+            message: `program target does not resolve to a prg cell: ${target}`,
+          });
+          return;
+        }
+        if (!watchingPrograms.includes(t.key)) watchingPrograms.push(t.key);
       });
-      store.put(t);
-    }
+      (proposal.hyperedges ?? []).forEach((h, i) => {
+        if (!store.getHyperedge(h.id)) {
+          unresolved.push({
+            path: `hyperedges[${i}].id`,
+            message: `hyperedge does not exist: ${h.id}`,
+          });
+        }
+      });
+      if (unresolved.length > 0) {
+        return { accepted: false, issues: unresolved, warnings: [...screenWarnings, ...att.warnings], attenuations };
+      }
+      cell.programs = watchingPrograms;
 
-    // The new cell's own effective from any pre-existing incoming edges (0 for a
-    // fresh key, so this matches R1 for a brand-new cell).
-    const mSelf = neighborMass(store, cell.key);
-    cell.scores.effective = effectiveConfidence({
-      stated: att.confidence,
-      calibration: factor,
-      supportMass: mSelf.supportMass,
-      challengeMass: mSelf.challengeMass,
-    });
-    store.put(cell);
-    if (store instanceof SqliteStore) {
-      indexCell(cell, store);
-    }
+      // A same-text correction can change metadata, scope, or relationships.
+      // Honor an explicit active supersession before applying text dedup;
+      // replaying an already completed correction can still be a no-op.
+      const dup = store.findByContentKey(cell.kind, contentKey(cell.kind, cell.title));
+      const supersedesActive = cell.edgesOut.some(edge =>
+        edge.relation === "supersedes" && store.get(edge.target)?.status === "active");
+      if (dup && dup.body === cell.body && !supersedesActive) {
+        return {
+          accepted: true,
+          cell: dup,
+          issues: [],
+          warnings: [...screenWarnings, ...att.warnings, "deduplicated: identical active cell exists"],
+          attenuations,
+        };
+      }
+      return undefined;
+    };
+
+    // Avoid provider work for invalid or duplicate proposals. Recheck inside
+    // the transaction because another writer may commit during embedding.
+    const early = checkRelationsAndDedup();
+    if (early) return early;
+    const vector = store instanceof SqliteStore ? embeddingForCell(cell) : undefined;
+    const persist = (): AdmissionResult => {
+      const rechecked = checkRelationsAndDedup();
+      if (rechecked) return rechecked;
+
+      store.put(cell); // store first so the new cell's edges exist for the walks
+      const affected = new Set(cell.edgesOut.filter(e => e.weight !== 0).map(e => e.target));
+
+      // Join declared hyperedges: append this cell as a member (next ordinal)
+      // unless it already belongs. Resolution above guarantees existence.
+      for (const h of proposal.hyperedges ?? []) {
+        const bundle = store.getHyperedge(h.id)!;
+        if (bundle.members.some((m) => m.key === cell.key)) continue;
+        const ordinal = bundle.members.reduce((max, m) => Math.max(max, m.ordinal), -1) + 1;
+        bundle.members.push({
+          key: cell.key,
+          role: h.role ?? "member",
+          ordinal,
+          ...(h.weight !== undefined ? { weight: h.weight } : {}),
+        });
+        store.putHyperedge(bundle);
+      }
+
+      // Supersede: an explicit supersedes edge demotes its target and extends lineage.
+      // All targets are already canonical. Refresh the retired source's former
+      // evidential targets too: its inactive evidence no longer contributes mass.
+      for (const e of cell.edgesOut) {
+        if (e.relation !== "supersedes") continue;
+        const t = store.get(e.target);
+        if (!t) continue;
+        if (t.status === "active") {
+          for (const prior of t.edgesOut) if (prior.weight !== 0) affected.add(prior.target);
+          t.status = "superseded";
+          store.put(t);
+          if (!cell.lineage.includes(t.key)) cell.lineage.unshift(t.key);
+        }
+      }
+
+      // depends_on is inert in the score walks by design, but a dependency that is
+      // no longer active means this cell rests on a retracted foundation. Non-blocking
+      // warning: the write still stands, the caller is told what it leaned on.
+      for (const e of cell.edgesOut) {
+        if (e.relation !== "depends_on") continue;
+        const t = store.get(e.target);
+        if (t && t.status !== "active") {
+          relWarnings.push(`depends_on target is ${t.status}: ${t.key}`);
+        }
+      }
+
+      // Snapshot the affected scores before writing them so edge order cannot
+      // change the result. The operator remains responsible for deeper cascades.
+      affected.add(cell.key);
+      const updates = [...affected].flatMap(key => {
+        const t = key === cell.key ? cell : store.get(key);
+        if (!t) return [];
+        const m = neighborMass(store, t.key);
+        t.scores.effective = effectiveConfidence({
+          stated: t.scores.conf,
+          calibration: t.scores.actorCalibration,
+          supportMass: m.supportMass,
+          challengeMass: m.challengeMass,
+        });
+        return [t];
+      });
+      for (const updated of updates) store.put(updated);
+      if (vector) store.putSemanticVector(vector);
+      return accepted();
+    };
+    return store.atomic ? store.atomic(persist) : persist();
   }
 
-  return {
-    accepted: true,
-    cell,
-    issues: [],
-    warnings: [...screenWarnings, ...att.warnings, ...relWarnings],
-    attenuations,
-  };
+  return accepted();
 }
 
 function normalizeExplicitNulls(proposal: WriteProposal): WriteProposal {

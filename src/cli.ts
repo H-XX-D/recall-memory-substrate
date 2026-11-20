@@ -3,7 +3,7 @@
 // and installer sync commands stay deferred; this is the npm/bin entry point.
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { platform } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { admit } from "./admission.js";
 import { actorCalibrationFactor } from "./actors.js";
@@ -20,17 +20,21 @@ import { claudeSyncStatus, DEFAULT_AUTO_MEMORY_ROOT, runClaudeSync } from "./cla
 import { codexSyncStatus, runCodexSync } from "./codex-sync.js";
 import { migrate } from "./migrate.js";
 import { analyzeMemory, memoryHealthToProposal } from "./analysis.js";
+import { summarizeMemoryHealth } from "./health-summary.js";
 import { addDagOverlay, analyzeDagOverlay, type DagOverlayInput } from "./dag.js";
 import { dagAnalysisToKeyedProposals, deriveAdmit, memoryHealthDerivationKey } from "./derivation.js";
 import { diffStore, parseKinds, parseSince, renderDiffSummary } from "./diff.js";
+import { repairEdgeTargets } from "./edge-repair.js";
 import { renderDeltasCsv, valueSeries } from "./deltas.js";
 import { runAndRecordEval, runEvalAndDerive, type RecallEvalSuite } from "./evals.js";
 import { addHyperedge, type HyperedgeInput } from "./hyperedges.js";
+import { traceImpact } from "./impact.js";
 import { importGlobalToLocal } from "./local-import.js";
-import { inspectCell, resolveCell } from "./cell-context.js";
+import { cellExpansionView, inspectCell, resolveCell } from "./cell-context.js";
 import { compileContext, formatContextPacket } from "./compile.js";
 import { buildWriteGuidance } from "./guidance.js";
 import { FederatedReadStore } from "./federated-store.js";
+import { scopeStore } from "./scoped-store.js";
 import { runOperatorCycle } from "./operator.js";
 import { runProgramCell } from "./programs.js";
 import { reindexSemantic } from "./semantic.js";
@@ -110,6 +114,7 @@ interface ParsedArgs {
   csv: boolean;
   topic: boolean;
   maxItems?: number;
+  depth?: number;
 }
 
 interface Route {
@@ -386,7 +391,22 @@ export function runCli(argv: string[], options: RunCliOptions = {}): number {
         // export and re-import, where a mutation would break round-trip
         // idempotence). Retrieval reinforcement is the agent-facing recall_cell
         // MCP tool's job, where a read genuinely is the agent's attention.
-        outJson(out, inspectCell(store, target));
+        const inspected = inspectCell(store, target);
+        outJson(out, args.summary || inspected.requestedField
+          ? cellExpansionView(inspected, { summary: args.summary }) : inspected);
+        return 0;
+      });
+    }
+
+    if (command === "impact") {
+      const targets = args.command.slice(1);
+      if (targets.length === 0) throw new Error("impact requires at least one key or handle");
+      return withReadStore(args, route, env, (store) => {
+        const reports = targets.map((target) => traceImpact(store, target, {
+          maxDepth: args.depth,
+          limit: args.limitExplicit,
+        }));
+        outJson(out, { reports });
         return 0;
       });
     }
@@ -596,7 +616,8 @@ export function runCli(argv: string[], options: RunCliOptions = {}): number {
     if (command === "health") {
       if (!args.derive) {
         return withReadStore(args, route, env, (store) => {
-          outJson(out, analyzeMemory(store, options.now ? new Date(options.now) : undefined));
+          const report = analyzeMemory(store, options.now ? new Date(options.now) : undefined);
+          outJson(out, args.summary ? summarizeMemoryHealth(report) : report);
           return 0;
         });
       }
@@ -607,7 +628,7 @@ export function runCli(argv: string[], options: RunCliOptions = {}): number {
         const project = route.slug ?? args.project;
         const proposal = memoryHealthToProposal(report, { project });
         const derived = deriveAdmit(store, proposal, memoryHealthDerivationKey(now, project), now.toISOString());
-        outJson(out, { report, derive: derived });
+        outJson(out, { report: args.summary ? summarizeMemoryHealth(report) : report, derive: derived });
         return 0;
       } finally {
         store.close();
@@ -740,6 +761,14 @@ export function runCli(argv: string[], options: RunCliOptions = {}): number {
       }
     }
 
+    if (command === "repair-edges") {
+      const store = openWriteStore(route.dbPath);
+      try {
+        outJson(out, repairEdgeTargets(store, { apply: args.apply }));
+        return 0;
+      } finally { store.close(); }
+    }
+
     // maintain always derives: there is no --no-derive flag, since deriving
     // (operator + eval + health witnesses) is the whole purpose of a
     // maintenance pass, not an optional extra.
@@ -851,6 +880,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (arg === "--csv") parsed.csv = true;
     else if (arg === "--topic") parsed.topic = true;
     else if (arg === "--max-items") parsed.maxItems = positiveInt(requireValue(argv, ++i, arg), arg);
+    else if (arg === "--depth") parsed.depth = positiveInt(requireValue(argv, ++i, arg), arg);
     else if (arg === "--words") parsed.words = positiveInt(requireValue(argv, ++i, arg), arg);
     else if (arg === "--limit") {
       parsed.limit = positiveInt(requireValue(argv, i + 1, arg), arg);
@@ -900,7 +930,8 @@ function withReadStore<T>(
   }
   const store = openWriteStore(route.dbPath);
   try {
-    return run(store);
+    const graph = localGraphPaths(env, registryDbPath(env)).find(entry => resolve(entry.path) === resolve(route.dbPath));
+    return run(graph ? scopeStore(store, graph.graph) : store);
   } finally {
     store.close();
   }
@@ -1066,7 +1097,8 @@ Commands:
   recall storage [--db path] [--project slug]
   recall compile "task" [--words 900] [--limit 10] [--no-health] [--inline-refs] [--ref-params] [--db path] [--project slug]
   recall search "query" [--limit 10] [--db path] [--project slug]
-  recall cell show <key-or-handle> [--db path] [--project slug]
+  recall cell show <key-or-handle[#field.path]> [--summary] [--db path] [--project slug]
+  recall impact <key-or-handle>... [--depth 4] [--limit 50] [--db path] [--project slug]
   recall diff --since <ISO|30m|2h|7d|4w> [--kinds a,b] [--summary] [--max-items 12] [--db path] [--project slug]
   recall deltas <cell|topic> [--topic] [--csv]     numeric value series with deltas (lineage or topic)
   recall hyperedge add --json edge.json [--db path] [--project slug]
@@ -1083,7 +1115,7 @@ Commands:
   recall eval run [--derive] [--json suite.json|-] [--db path] [--project slug]
   recall eval list [--limit 10] [--db path] [--project slug]
   recall eval show <id> [--db path] [--project slug]
-  recall health [--derive] [--db path] [--project slug]
+  recall health [--summary] [--derive] [--db path] [--project slug]
   recall operate once [--derive] [--db path] [--project slug]
   recall operate list [--limit 10] [--db path] [--project slug]
   recall operate show <id> [--db path] [--project slug]
@@ -1101,6 +1133,7 @@ Commands:
   recall codex status
   recall reindex [--missing-only] [--db path] [--project slug]
   recall maintain [--all-graphs] [--db path] [--project slug]
+  recall repair-edges [--apply] [--db path] [--project slug]
   recall service install [--interval-min 60]
   recall service uninstall
   recall service status

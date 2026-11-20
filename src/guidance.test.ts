@@ -30,7 +30,7 @@ test("candidate edges surface similar active cells, exclude self and existing ta
   assert.ok(g.candidateEdges.every((c) => c.target !== r.cell!.key));
   const toBelief = g.candidateEdges.find((c) => c.kind === "bel");
   assert.ok(toBelief, "similar belief should be a candidate");
-  assert.equal(toBelief!.relation, "supports");
+  assert.equal(toBelief!.relation, null, "related observations do not establish the direction of evidence");
   assert.ok(toBelief!.handle.length > 0 && toBelief!.title.length > 0);
   store.close();
 });
@@ -223,4 +223,24 @@ test("guidance reports existing programs whose target selects the new cell", () 
   const g2 = buildWriteGuidance(store, unrelated.cell!, unrelated);
   assert.deepEqual(g2.matchingPrograms, []);
   store.close();
+});
+
+test("guidance does not treat shared words as support or reverse dependencies", () => {
+  const store = new SqliteStore();
+  try {
+    const objective = admit({ kind: "obj", title: "Quartz pipeline launch", body: "Objective", confidence: 0.6 }, { store }).cell!;
+    const task = admit({ kind: "tsk", title: "Quartz pipeline documentation", body: "Open work", confidence: 0.6 }, { store }).cell!;
+    const candidates = buildWriteGuidance(store, task, { warnings: [] }, { suggestPrograms: false }).candidateEdges;
+    assert.equal(candidates.find(c => c.target === objective.key)?.relation, null);
+    assert.match(candidates.find(c => c.target === objective.key)?.reason ?? "", /actually requires/);
+  } finally { store.close(); }
+});
+
+test("guidance rejects a single shared procedural word in an unrelated body", () => {
+  const store = new SqliteStore();
+  try {
+    const unrelated = admit({ kind: "ver", title: "Physics tensor verification", body: "The calculation also tested a memory write pipeline.", confidence: 0.6 }, { store }).cell!;
+    const current = admit({ kind: "ver", title: "Quartz atomic memory write pipeline verified", body: "Tested", confidence: 0.6 }, { store }).cell!;
+    assert.ok(!buildWriteGuidance(store, current, { warnings: [] }, { suggestPrograms: false }).candidateEdges.some(c => c.target === unrelated.key));
+  } finally { store.close(); }
 });

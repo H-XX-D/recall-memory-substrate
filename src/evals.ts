@@ -20,10 +20,19 @@ export type RecallEvalInvariant =
   | "depends-on-acyclic"
   | "prefix-resolution";
 
+export interface RecallEvalExpectations {
+  /** Exact stable keys, qualified with graph in a read union. All must appear. */
+  expectedIds?: string[];
+  forbiddenIds?: string[];
+  minResults?: number;
+  /** Use zero to assert a loud miss instead of an unrelated result. */
+  maxResults?: number;
+}
+
 export type RecallEvalCase =
-  | { name: string; kind: "search"; query: string; expectContains?: string; minResults?: number }
-  | { name: string; kind: "semantic"; query: string; expectContains?: string; minResults?: number }
-  | { name: string; kind: "compile"; task: string; expectContains?: string; maxWords?: number }
+  | ({ name: string; kind: "search"; query: string; expectContains?: string } & RecallEvalExpectations)
+  | ({ name: string; kind: "semantic"; query: string; expectContains?: string } & RecallEvalExpectations)
+  | ({ name: string; kind: "compile"; task: string; expectContains?: string; maxWords?: number } & RecallEvalExpectations)
   | { name: string; kind: "invariant"; invariant: RecallEvalInvariant }
   | { name: string; kind: "subgraph"; filter: SubgraphFilter; minResults?: number };
 
@@ -76,7 +85,7 @@ export function runRecallEval(
   suite: RecallEvalSuite = defaultEvalSuite(),
   now: Date = new Date(),
 ): RecallEvalResult {
-  const cases = suite.cases.map((c) => runCase(store, c));
+  const cases = suite.cases.map((c) => runCase(store, c, now));
   const score = roundScore(cases.reduce((sum, c) => sum + c.score, 0) / (cases.length || 1));
   return {
     name: suite.name,
@@ -87,14 +96,14 @@ export function runRecallEval(
   };
 }
 
-function runCase(store: Store, c: RecallEvalCase): RecallEvalCaseResult {
+function runCase(store: Store, c: RecallEvalCase, now: Date): RecallEvalCaseResult {
   switch (c.kind) {
     case "search":
       return runSearchCase(store, c);
     case "semantic":
       return runSemanticCase(store, c);
     case "compile":
-      return runCompileCase(store, c);
+      return runCompileCase(store, c, now);
     case "invariant":
       return runInvariantCase(store, c);
     case "subgraph":
@@ -117,13 +126,14 @@ function runSearchCase(
   const containsOk =
     !c.expectContains ||
     hits.some((h) => h.cell.title.includes(c.expectContains!) || h.cell.handle.includes(c.expectContains!));
-  const passed = hits.length >= minResults && containsOk;
+  const expectations = checkExpectations(hits.map(h => h.cell.key), c);
+  const passed = expectations.passed && containsOk;
   return {
     name: c.name,
     kind: c.kind,
     passed,
     score: passed ? 1 : 0,
-    details: { hitCount: hits.length, minResults, containsOk },
+    details: { hitCount: hits.length, minResults, containsOk, ...expectations.details },
   };
 }
 
@@ -136,31 +146,55 @@ function runSemanticCase(
   const containsOk =
     !c.expectContains ||
     hits.some((h) => h.cell.title.includes(c.expectContains!) || h.cell.handle.includes(c.expectContains!));
-  const passed = hits.length >= minResults && containsOk;
+  const expectations = checkExpectations(hits.map(h => h.cell.key), c);
+  const passed = expectations.passed && containsOk;
   return {
     name: c.name,
     kind: c.kind,
     passed,
     score: passed ? 1 : 0,
-    details: { hitCount: hits.length, minResults, containsOk },
+    details: { hitCount: hits.length, minResults, containsOk, ...expectations.details },
   };
 }
 
 function runCompileCase(
   store: Store,
   c: Extract<RecallEvalCase, { kind: "compile" }>,
+  now: Date,
 ): RecallEvalCaseResult {
   const maxWords = c.maxWords ?? 900;
-  const packet = compileContext(store, c.task, { budgetWords: maxWords });
+  const packet = compileContext(store, c.task, { budgetWords: maxWords }, now);
   const withinBudget = packet.wordCount <= maxWords;
-  const containsOk = !c.expectContains || formatContextPacket(packet).includes(c.expectContains);
-  const passed = withinBudget && containsOk;
+  // The objective and compiler query echo user input; they are not retrieval
+  // evidence. Nor is an unrendered expansion handle proof of visible context.
+  const evidence = formatContextPacket({ ...packet, objective: "", compilerState: [] });
+  const references = evidence.split("\n").flatMap(line => {
+    const ref = line.match(/\[([^\]\n]+)\]$/u)?.[1];
+    return ref?.split("->") ?? [];
+  });
+  const visibleIds = packet.expansionHandles.filter(id =>
+    references.some(ref => ref === id || ref.endsWith(`:${id}`)),
+  );
+  const containsOk = !c.expectContains || evidence.includes(c.expectContains);
+  const expectations = checkExpectations(visibleIds, c);
+  const passed = withinBudget && containsOk && expectations.passed;
   return {
     name: c.name,
     kind: c.kind,
     passed,
     score: passed ? 1 : 0,
-    details: { wordCount: packet.wordCount, maxWords, withinBudget, containsOk },
+    details: { wordCount: packet.wordCount, maxWords, withinBudget, containsOk, ...expectations.details },
+  };
+}
+
+function checkExpectations(ids: string[], c: RecallEvalExpectations) {
+  const found = new Set(ids);
+  const missingIds = (c.expectedIds ?? []).filter(id => !found.has(id));
+  const forbiddenFound = (c.forbiddenIds ?? []).filter(id => found.has(id));
+  const countOk = ids.length >= (c.minResults ?? 0) && ids.length <= (c.maxResults ?? Infinity);
+  return {
+    passed: missingIds.length === 0 && forbiddenFound.length === 0 && countOk,
+    details: { retrievedIds: ids, missingIds, forbiddenFound, countOk },
   };
 }
 
@@ -207,7 +241,13 @@ function keyHandleConsistency(name: string, store: Store, active: Cell[]): Recal
   let collisions = 0;
   let unresolved = 0;
   for (const cell of active) {
-    const resolved = store.getByHandle(cell.handle);
+    let resolved: Cell | undefined;
+    try { resolved = store.getByHandle(cell.handle); }
+    catch (error) {
+      if (!isAmbiguousLookup(error)) throw error;
+      collisions += 1;
+      continue;
+    }
     if (!resolved) {
       unresolved += 1;
       continue;
@@ -229,9 +269,16 @@ function keyHandleConsistency(name: string, store: Store, active: Cell[]): Recal
 // details on a badly corrupted graph.
 function edgeTargetsResolve(name: string, store: Store, active: Cell[]): RecallEvalCaseResult {
   const dangling: string[] = [];
+  const ambiguousTargets: string[] = [];
   for (const cell of active) {
     for (const edge of cell.edgesOut) {
-      const target = store.get(edge.target) ?? store.getByHandle(edge.target);
+      let target: Cell | undefined;
+      try { target = store.get(edge.target) ?? store.getByHandle(edge.target); }
+      catch (error) {
+        if (!isAmbiguousLookup(error)) throw error;
+        if (ambiguousTargets.length < 10) ambiguousTargets.push(`${edge.source} ${edge.relation} ${edge.target}`);
+        continue;
+      }
       if (!target) {
         if (dangling.length < 10) {
           dangling.push(`${edge.source} ${edge.relation} ${edge.target}`);
@@ -239,13 +286,13 @@ function edgeTargetsResolve(name: string, store: Store, active: Cell[]): RecallE
       }
     }
   }
-  const passed = dangling.length === 0;
+  const passed = dangling.length === 0 && ambiguousTargets.length === 0;
   return {
     name,
     kind: "invariant",
     passed,
     score: passed ? 1 : 0,
-    details: { checked: active.length, dangling },
+    details: { checked: active.length, dangling, ambiguousTargets },
   };
 }
 
@@ -370,7 +417,11 @@ function prefixResolution(name: string, store: Store, active: Cell[]): RecallEva
       score: passed ? 1 : 0,
       details: { checked: 1, prefix, resolvedKey: resolved?.key },
     };
-  } catch {
+  } catch (error) {
+    if (!isAmbiguousLookup(error)) return {
+      name, kind: "invariant", passed: false, score: 0,
+      details: { checked: 1, prefix, error: error instanceof Error ? error.message : String(error) },
+    };
     // resolveCell throws when the prefix is ambiguous: still a pass, the
     // resolver behaved correctly, it just found more than one match.
     return {
@@ -381,6 +432,11 @@ function prefixResolution(name: string, store: Store, active: Cell[]): RecallEva
       details: { checked: 1, prefix, ambiguous: true },
     };
   }
+}
+
+function isAmbiguousLookup(error: unknown): boolean {
+  return error instanceof Error && (error.name === "AmbiguousHandleError"
+    || /^ambiguous cell (?:reference|id prefix):/i.test(error.message));
 }
 
 function roundScore(value: number): number {

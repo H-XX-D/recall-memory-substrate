@@ -8,9 +8,9 @@ small, auditable, and schema-first.
 This file covers two roles. **Working on the repo** (building, testing,
 changing Recall) is covered here in full. **Operating Recall as your memory**
 (an agent using the MCP tools) is governed by
-[`docs/LLM_INTEGRATION.md`](docs/LLM_INTEGRATION.md). Read that before
+[`docs/mcp.md`](docs/mcp.md). Read that before
 composing your first write proposal, and see
-[`docs/LLM_SYSTEM_PROMPT.md`](docs/LLM_SYSTEM_PROMPT.md) for the drop-in
+[`integrations/codex/skill/SKILL.md`](integrations/codex/skill/SKILL.md) for the drop-in
 operating prompt.
 
 ## Orientation
@@ -18,12 +18,12 @@ operating prompt.
 | Path | What lives there |
 |---|---|
 | `src/cli.ts` | CLI dispatch: every user-facing verb |
-| `src/core/` | Runtime: `store` (SQLite + FTS5), `admission` (write firewall), `evidence` (effective confidence), `programs` (score/watch/drift/quorum), `retrieval`, `context-compiler`, `daemon`, `calibration`, `acp`, `secrets`, … |
-| `src/mcp/server.ts` | Stdio MCP server (45 tools) and idle self-exit |
-| `tests/` | `node:test` suites, compiled to `dist/tests` and run from there |
-| `scripts/` | `e2e.mjs` (94 checks), `bench.mjs`, `public-bench.mjs`, installers |
+| `src/*.ts` | Runtime: `store` (SQLite + FTS5), `admission` (write firewall), `evidence` (effective confidence), `programs` (score/watch/drift/quorum), `retrieval`, `context-compiler`, `daemon`, `calibration`, `acp`, `secrets`, … |
+| `src/mcp-server.ts` | Stdio MCP server (see the `TOOLS` declaration) and idle self-exit |
+| `src/*.test.ts` | `node:test` suites run directly through `tsx` |
+| `scripts/` | `release-acceptance.mjs` (packed-package installation and end-to-end checks) |
 | `python/` | Optional Python client toolkit (stdlib-first; wraps the CLI) |
-| `docs/` | Reference docs: [`docs/README.md`](docs/README.md) is the index |
+| `docs/` | Reference docs: [`docs/overview.md`](docs/overview.md) is the index |
 
 ## Build & verify
 
@@ -31,16 +31,16 @@ operating prompt.
 npm install
 npm run build     # tsc
 npm test          # full unit + integration suite
-npm run e2e       # 94 end-to-end checks across user + agent workflows
-npm run smoke     # init + status on a throwaway db
+npm run typecheck
+npm run test:python
+npm run test:acceptance  # packed CLI, library and Python consumer checks
 ```
 
 **Definition of done for any change:**
 
-1. `npm test && npm run e2e` pass clean.
+1. `npm test && npm run typecheck && npm run test:python && npm run test:acceptance` pass clean.
 2. Docs updated when the command surface, MCP tools, or write schema change,
-   including the implementation-status table in `docs/README.md` and the
-   README cheat sheet/counts.
+   including `docs/cli.md`, `docs/mcp.md`, and the README when applicable.
 3. A `CHANGELOG.md` entry under `[Unreleased]`.
 4. No secrets, personal paths, or private content in code, tests, or docs.
 
@@ -56,10 +56,9 @@ durable fact written anywhere but Recall is invisible to the conflict and
 effective-confidence machinery and goes silently stale. And when you learn
 something that **corrects or invalidates** an earlier fact, do not overwrite it
 or add an unlinked duplicate; **supersede it** by admitting the new cell with
-`evidence.contradicts` pointing at the prior cell id. Recall then demotes the
-old cell and marks it challenged, so every future session sees the current
-answer *and* that the old one was overruled. Superseding is the line between
-memory that merely persists and memory that stays honest.
+`edges: [{"relation":"supersedes","target":"<prior-cell-id>"}]`. Recall
+then marks the prior cell superseded and preserves the lineage. Use
+`contradicts` for evidence challenging a claim while keeping both claims active.
 
 ## Development rules
 
@@ -70,8 +69,8 @@ memory that merely persists and memory that stays honest.
   allowed only through declared, versioned, sandboxed interfaces, and they
   write back through the same admission path as everyone else.
 - Admission philosophy: **warn, don't reject**, for quality signals (title
-  length, near-duplicates); reject only schema violations and secret-looking
-  content.
+  length, near-duplicates); reject structural invalidity, including missing or ambiguous references.
+  Secret detection flags sensitivity; it does not encrypt the primary graph.
 - Prefer structured records over prose blobs. Every durable write needs
   scope, provenance, tags, confidence, uncertainty, source quality, and
   rollback metadata.
@@ -83,11 +82,10 @@ memory that merely persists and memory that stays honest.
 - Keep the daemon quiet by default; users inspect state through CLI/TUI.
 - Retrieval behavior (IDF, stemming, graph prior, recency decay, literal
   code-symbol matching) is pinned by the adversarial tests in
-  `tests/retrieval-quality.test.ts`. A ranking change that breaks them needs
+  `src/retrieval.test.ts` and `src/context-quality.test.ts`. A ranking change that breaks them needs
   a deliberate test update with rationale, not a workaround.
 - Never store secrets in the primary graph. Secrets go only through the
-  encrypted side graph via explicit
-  `recall secrets save --confirm-secret-save`.
+  encrypted side store (`src/secrets.ts`) with explicit authorization.
 
 ## Operating Recall as memory (quick contract)
 
@@ -102,13 +100,13 @@ The loop is **compile → work → write back**:
    (free-text `contradicts` references never resolve and starve calibration).
 4. **On a correction, supersede.** If the new write changes or invalidates an
    existing fact, first `recall_search` for the prior cell, then admit the new
-   one with `evidence.contradicts: ["<prior-cell-id>"]`. A correction without
+   one with `edges: [{"relation":"supersedes","target":"<prior-cell-id>"}]`. A correction without
    that link leaves two competing cells and no resolution.
 5. Never claim memory was saved if the write was rejected; confirm the
    `accepted: true` cell id before reporting it as stored.
 
 Full contract, proposal shape, and tag families:
-[`docs/LLM_INTEGRATION.md`](docs/LLM_INTEGRATION.md).
+[`docs/mcp.md`](docs/mcp.md).
 
 ## Ring model
 

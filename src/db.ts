@@ -7,6 +7,9 @@ export type Db = DatabaseSync;
 
 export function openDb(path = ":memory:"): Db {
   const db = new DatabaseSync(path);
+  // A CLI, hook, daemon and MCP process may share this database. Install the
+  // bounded wait before WAL/schema setup, which can itself need a write lock.
+  db.exec("PRAGMA busy_timeout = 5000");
   db.exec("PRAGMA journal_mode = WAL");
   db.exec(`
     CREATE TABLE IF NOT EXISTS cells (
@@ -20,6 +23,7 @@ export function openDb(path = ":memory:"): Db {
   `);
   db.exec("CREATE INDEX IF NOT EXISTS idx_cells_handle ON cells(handle)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_cells_content ON cells(kind, content_key)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_cells_status_kind ON cells(status, kind)");
   db.exec(`
     CREATE TABLE IF NOT EXISTS edges (
       source TEXT NOT NULL,

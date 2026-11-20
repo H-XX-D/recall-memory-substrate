@@ -1,14 +1,15 @@
 // v5 MCP server: a hand-rolled JSON-RPC-2.0-over-stdio dispatcher (mirrors the
 // shipped recall MCP, no SDK). handleMcpRequest is the pure, testable core; the
-// stdio readline loop is thin glue in mcp-cli.ts. Nineteen tools: recall_status,
+// stdio readline loop is thin glue in mcp-cli.ts. Twenty-one tools: recall_status,
 // recall_search, recall_compile, recall_cell, recall_write, recall_semantic,
 // recall_ref, recall_page, recall_hyperedge_add, recall_hyperedge_show,
 // recall_hyperedge_list, recall_dag_analyze, recall_program_run,
 // recall_program_runs, recall_eval_run, recall_subgraph, recall_health,
-// recall_storage. The daemon/operator tick runs from the Stop hook, not here.
+// recall_storage, recall_graphs. The daemon/operator tick runs from the Stop hook, not here.
 import { analyzeMemory, memoryHealthToProposal } from "./analysis.js";
+import { summarizeMemoryHealth } from "./health-summary.js";
 import { compileContext, formatContextPacket } from "./compile.js";
-import { inspectCell, resolveCell } from "./cell-context.js";
+import { cellExpansionView, inspectCell, resolveCell } from "./cell-context.js";
 import { actorCalibrationFactor } from "./actors.js";
 import { admit } from "./admission.js";
 import { buildWriteGuidance } from "./guidance.js";
@@ -44,6 +45,22 @@ export interface JsonRpcResponse {
 export interface McpRequestContext {
   project?: string;
   integrityGate?: boolean;
+  routing?: McpRoutingInfo;
+  resolveGraph?: (graph: string) => McpGraphRoute;
+  listGraphs?: (query: Record<string, unknown>) => unknown;
+}
+
+export interface McpRoutingInfo {
+  graph: string;
+  project?: string;
+  databasePath?: string;
+  readOnly: boolean;
+  members?: string[];
+}
+
+export interface McpGraphRoute {
+  store: Store;
+  routing: McpRoutingInfo;
 }
 
 const SERVER_NAME = "recall";
@@ -78,7 +95,7 @@ export const TOOLS = [
   { name: "recall_status", description: "Graph counts and lexical backend.", inputSchema: { type: "object", properties: {} } },
   { name: "recall_search", description: "Lexical search; returns id, kind, title, score.", inputSchema: { type: "object", properties: { query: { type: "string" }, limit: { type: "number" } }, required: ["query"] } },
   { name: "recall_compile", description: "Compile a budgeted context packet for a task.", inputSchema: { type: "object", properties: { task: { type: "string" }, words: { type: "number" }, health: { type: "boolean" }, inlineRefs: { type: "boolean" }, refParams: { type: "boolean" } }, required: ["task"] } },
-  { name: "recall_cell", description: "Expand one cell by id, prefix, handle, or address.", inputSchema: { type: "object", properties: { idOrAddress: { type: "string" } }, required: ["idOrAddress"] } },
+  { name: "recall_cell", description: "Expand one cell by id, prefix, handle, or address, with provenance and paginated relationship summaries. Add #field.path to retrieve only that exact field; summary:true omits the body.", inputSchema: { type: "object", properties: { idOrAddress: { type: "string" }, summary: { type: "boolean" }, neighborLimit: { type: "integer", minimum: 1, maximum: 100 }, neighborOffset: { type: "integer", minimum: 0 } }, required: ["idOrAddress"] } },
   { name: "recall_write_template", description: "Return the complete admission-firewall authoring template. Use it before rich writes to inspect every supported WriteProposal field and constraint.", inputSchema: { type: "object", properties: {} } },
   { name: "recall_write", description: "Admit a durable write through the one admission gate. In integrity mode every authorable primitive is required (use null only when genuinely not applicable), and edges must contain at least one honest resolvable connection. Never fabricate a write or edge; use the explicit no-write turn receipt when no durable outcome exists.", inputSchema: { type: "object", properties: WRITE_TOOL_PROPERTIES, required: ["kind", "title", "body", "confidence"] } },
   { name: "recall_semantic", description: "Semantic (vector) search; returns key, handle, title, score, backend.", inputSchema: { type: "object", properties: { query: { type: "string" }, limit: { type: "number" }, minScore: { type: "number" } }, required: ["query"] } },
@@ -93,8 +110,9 @@ export const TOOLS = [
   { name: "recall_eval_run", description: "Run the default model-free eval suite; with derive:true, admit its witness as a keyed derived write (day-bucketed per project).", inputSchema: { type: "object", properties: { derive: { type: "boolean" }, project: { type: "string" } } } },
   { name: "recall_subgraph", description: "Tag-composed retrieval over active cells (AND across kinds/project/topics/entities/since; every listed value within an array family required), newest-updated first.", inputSchema: { type: "object", properties: { kinds: { type: "array", items: { type: "string" } }, project: { type: "string" }, topics: { type: "array", items: { type: "string" } }, entities: { type: "array", items: { type: "string" } }, since: { type: "string" }, limit: { type: "number" } } } },
   { name: "recall_deltas", description: "Numeric value series with deltas: walks a cell's supersede lineage (or a topic's readings) oldest-first; csv:true returns CSV text.", inputSchema: { type: "object", properties: { target: { type: "string" }, topic: { type: "boolean" }, csv: { type: "boolean" }, limit: { type: "number" } }, required: ["target"] } },
-  { name: "recall_health", description: "Memory health report: belief pressure, staleness, contradictions, dangling edges, and provenance concentration; with derive:true, admit a day-bucketed witness cell and report accepted/duplicateOf.", inputSchema: { type: "object", properties: { derive: { type: "boolean" } } } },
+  { name: "recall_health", description: "Analyze all active records. Defaults to a compact summary with complete finding counts and up to eight examples per category; detail:full returns the full audit report. Distinguishes contradictions, concerns and missing/ambiguous targets. derive:true admits a day-bucketed witness based on the complete analysis.", inputSchema: { type: "object", properties: { derive: { type: "boolean" }, detail: { type: "string", enum: ["summary", "full"], default: "summary" } } } },
   { name: "recall_storage", description: "Storage stats: database path/bytes (including WAL sidecars), per-table row counts, average and maximum cell size.", inputSchema: { type: "object", properties: {} } },
+  { name: "recall_graphs", description: "Discover graph selectors and actual database paths. cwd recommends the deepest registered project; query filters the paginated inventory. Use graph on other tools; * is a read-only union.", inputSchema: { type: "object", properties: { cwd: { type: "string" }, query: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 100 }, offset: { type: "integer", minimum: 0 } } } },
 ] as const;
 
 export function handleMcpRequest(
@@ -112,13 +130,33 @@ export function handleMcpRequest(
           protocolVersion: PROTOCOL_VERSION,
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
           capabilities: { tools: {} },
+          instructions: "Compile task-specific context before substantial work; expand stable IDs for exact evidence and check conflicts. "
+            + (context.resolveGraph ? "Use recall_graphs with cwd and a small limit to discover the intended graph, then pass graph on reads and writes. project is metadata/filtering, not database routing. graph:* is read-only. Check write routing receipts; qualified IDs must agree with a selected local graph. " : "This embedding uses its supplied store; use its configured scope. ")
+            + "Save durable, source-grounded outcomes through recall_write; supersede prior cells when correcting them. Never put secrets in normal memory.",
         });
       case "tools/list":
         return ok(id, { tools: toolsForContext(context) });
       case "tools/call": {
         const name = stringParam(request.params, "name");
-        const args = recordParam(request.params, "arguments");
-        return ok(id, { content: [{ type: "text", text: callTool(name, args, store, context) }] });
+        const { graph, ...args } = recordParam(request.params, "arguments");
+        if (!TOOLS.some(tool => tool.name === name)) throw new Error(`Unknown tool: ${name}`);
+        let target = context.routing && context.resolveGraph ? context.resolveGraph("@default").store : store;
+        let selected = context;
+        if (graph !== undefined) {
+          if (typeof graph !== "string" || graph.trim() === "") throw new Error("graph must be a non-empty selector from recall_graphs");
+          if (name === "recall_graphs") throw new Error("recall_graphs lists routing without a graph selector");
+          if (!context.resolveGraph) throw new Error("Graph selection is unavailable in this embedding; configure an MCP graph router");
+          const route = context.resolveGraph(graph.trim());
+          target = route.store;
+          selected = { ...context, project: route.routing.project, routing: route.routing };
+        }
+        if (selected.routing?.readOnly && !supportsReadUnion(name, args)) {
+          throw new Error(`The read union cannot run ${name}; select a specific local graph from recall_graphs`);
+        }
+        return ok(id, {
+          content: [{ type: "text", text: callTool(name, args, target, selected) }],
+          ...(selected.routing ? { _meta: { "recall/routing": selected.routing } } : {}),
+        });
       }
       default:
         return err(id, -32601, `Unknown method: ${request.method}`);
@@ -136,7 +174,9 @@ function callTool(
 ): string {
   switch (name) {
     case "recall_status":
-      return JSON.stringify(store.stats());
+      return JSON.stringify({ ...store.stats(), ...(context.routing ? { routing: context.routing } : {}) });
+    case "recall_graphs":
+      return JSON.stringify(context.listGraphs?.(args) ?? { default: context.routing ?? null, graphs: [], message: "Graph discovery is unavailable in this embedding" });
     case "recall_write_template":
       return JSON.stringify({ schemaVersion: "recall.write.v5", template: WRITE_TEMPLATE });
     case "recall_search": {
@@ -154,6 +194,7 @@ function callTool(
       const task = String(args.task ?? args.objective ?? "");
       const words = typeof args.words === "number" ? args.words : 900;
       return formatContextPacket(compileContext(store, task, {
+        scope: context.routing?.graph,
         budgetWords: words,
         includeHealth: args.health !== false,
         inlineReferenceValues: args.inlineRefs === true,
@@ -162,25 +203,23 @@ function callTool(
     }
     case "recall_cell": {
       const ref = String(args.idOrAddress ?? args.id ?? "");
-      const c = inspectCell(store, ref).cell;
+      const inspected = inspectCell(store, ref);
+      const c = inspected.cell;
+      const view = cellExpansionView(inspected, {
+        summary: args.summary === true,
+        neighborLimit: typeof args.neighborLimit === "number" ? args.neighborLimit : undefined,
+        neighborOffset: typeof args.neighborOffset === "number" ? args.neighborOffset : undefined,
+      });
       // Retrieval bump: an agent pulling a cell into context is attention.
       // SqliteStore-only, so it is a no-op on any read-only store.
       if ("touchSalience" in store) {
         (store as SqliteStore).touchSalience(c.key, new Date().toISOString());
       }
-      return JSON.stringify({
-        id: c.key,
-        handle: c.handle,
-        kind: c.kind,
-        title: c.title,
-        body: c.body,
-        scores: c.scores,
-        status: c.status,
-        edgesOut: c.edgesOut,
-      });
+      return JSON.stringify(view);
     }
     case "recall_write": {
       const proposal = toProposal(args, context.project);
+      if (args.value === null && !context.integrityGate) delete proposal.value;
       // Derive the actor's standing calibration factor from this store's history
       // before R1 folds it into effective. Neutral until >= 3 resolved outcomes.
       const calibrationFactor = actorCalibrationFactor(store, proposal.owner ?? "claude-code");
@@ -190,6 +229,7 @@ function callTool(
       return JSON.stringify({
         accepted: r.accepted,
         id: r.cell?.key,
+        ...(context.routing ? { routing: context.routing } : {}),
         issues: r.issues,
         warnings: r.warnings,
         attenuations: r.attenuations,
@@ -355,9 +395,13 @@ function callTool(
       return JSON.stringify({ rows });
     }
     case "recall_health": {
+      if (args.detail !== undefined && args.detail !== "summary" && args.detail !== "full") {
+        throw new Error("recall_health detail must be summary or full");
+      }
       const now = new Date();
       const report = analyzeMemory(store, now);
-      if (args.derive !== true) return JSON.stringify(report);
+      const view = args.detail === "full" ? report : summarizeMemoryHealth(report);
+      if (args.derive !== true) return JSON.stringify(view);
       const proposal = memoryHealthToProposal(report, { project: context.project });
       const derived = deriveAdmit(
         store,
@@ -365,7 +409,7 @@ function callTool(
         memoryHealthDerivationKey(now, context.project),
         now.toISOString(),
       );
-      return JSON.stringify({ ...report, derived: { accepted: derived.accepted, duplicateOf: derived.duplicateOf } });
+      return JSON.stringify({ ...view, derived: { accepted: derived.accepted, duplicateOf: derived.duplicateOf } });
     }
     case "recall_storage": {
       if (!("storageStats" in store)) {
@@ -392,11 +436,23 @@ function toProposal(args: Record<string, unknown>, project?: string): WritePropo
 }
 
 function toolsForContext(context: McpRequestContext): readonly unknown[] {
-  if (!context.integrityGate) return TOOLS;
   const required = Object.keys(WRITE_TEMPLATE);
-  return TOOLS.map((tool) => tool.name === "recall_write"
-    ? { ...tool, inputSchema: { ...tool.inputSchema, required } }
-    : tool);
+  return TOOLS.map(tool => ({ ...tool, inputSchema: {
+    ...tool.inputSchema,
+    properties: { ...tool.inputSchema.properties, ...(!context.resolveGraph || tool.name === "recall_graphs" ? {} : {
+      graph: { type: "string", description: "Database selector from recall_graphs. Omit for the startup route; @default selects it explicitly; * reads all existing registered graphs. project is a metadata/filter field, not a database selector." },
+    }) },
+    ...(context.integrityGate && tool.name === "recall_write" ? { required } : {}),
+  } }));
+}
+
+function supportsReadUnion(name: string, args: Record<string, unknown>): boolean {
+  if (name === "recall_health" || name === "recall_dag_analyze") return args.derive !== true;
+  return new Set([
+    "recall_status", "recall_search", "recall_compile", "recall_cell", "recall_ref",
+    "recall_semantic", "recall_page", "recall_subgraph", "recall_deltas",
+    "recall_hyperedge_show", "recall_hyperedge_list", "recall_write_template",
+  ]).has(name);
 }
 
 function ok(id: JsonRpcId, result: unknown): JsonRpcResponse {

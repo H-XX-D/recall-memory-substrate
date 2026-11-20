@@ -239,6 +239,20 @@ export interface SearchHit {
   backend: LexicalBackend;
 }
 
+export interface SearchOptions {
+  limit?: number;
+  /** Minimum number of distinct canonical query terms a result must match. */
+  minimumShouldMatch?: number;
+  /** Match handles, titles, tags, and summaries instead of incidental body text. */
+  focusOnly?: boolean;
+  /** Require an authored entity named by the query, before applying limit. */
+  subjectOnly?: boolean;
+  /** Require one of up to 32 normalized literal identifiers before limit; no stemming/substrings. */
+  anchorTerms?: string[];
+  /** Recent order keeps the same lexical eligibility; it is not a broad scan. */
+  order?: "relevance" | "recent";
+}
+
 export interface StoreStats {
   cells: number;
   activeCells: number;
@@ -248,14 +262,20 @@ export interface StoreStats {
 }
 
 export interface Store {
+  /** Known local graph identity; qualified references must agree with it. */
+  readonly graphName?: string;
+  /** Run a synchronous group of writes atomically, when supported by the store. */
+  atomic?<T>(run: () => T): T;
   put(cell: Cell): void; // insert or replace by key, with the cell's edgesOut
   get(key: string): Cell | undefined;
   getByHandle(handle: string): Cell | undefined;
+  findByKeyPrefix?(prefix: string, limit?: number): Cell[];
   all(): Cell[];
   active(): Cell[]; // status === "active"
+  activeByKind?(kind: Kind): Cell[]; // optional indexed enumeration, same active contract
   neighbors(key: string): NeighborLink[]; // edges incident in either direction
   findByContentKey(kind: Kind, contentKey: string): Cell | undefined; // dedup probe
-  search(query: string, opts?: { limit?: number }): SearchHit[];
+  search(query: string, opts?: SearchOptions): SearchHit[];
   lexicalBackend(): LexicalBackend;
   stats(): StoreStats;
   close(): void;

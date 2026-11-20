@@ -3,7 +3,7 @@
 `recall-mcp` is a Model Context Protocol server for the Recall memory
 substrate. It speaks JSON-RPC 2.0 over newline-delimited stdio (no MCP SDK
 dependency): each line of stdin is one JSON-RPC request, each response is
-written to stdout as one JSON line. It exposes 19 tools that read and write a
+written to stdout as one JSON line. It exposes 21 tools that read and write a
 Recall SQLite store: status and storage statistics, lexical and semantic
 search, context compilation, single-cell and
 reference lookups, curated pages, tag-composed subgraph queries, numeric
@@ -19,9 +19,46 @@ slug is a startup error), then the `RECALL_DB` environment variable, then the
 deepest registered project whose root contains the server process's current
 working directory, and finally the home local store at
 `~/.recall/db/home.sqlite3` (relocated by `RECALL_HOME`). The server opens that
-database once at startup and keeps it open for the life of the process; it
-closes the database and exits when stdin closes. The server stays
-single-store: federated reads across every local graph exist only on the CLI.
+database as the default route and keeps it open for the life of the process.
+When stdin closes, it closes its opened databases and lets pending stdout
+writes drain before exiting, so the final responses remain complete JSON lines.
+
+Every store tool accepts optional `graph`: a registered graph selector,
+`"home"` for global memory, `"@default"` for the startup route, or `"*"` for a
+read-only union of existing home/project graphs. Omission preserves the startup
+route. `project` retains its metadata/filter meaning; it does not select a
+physical database. A selected project's writes carry that project's scope.
+Unknown selectors, path strings and registered-but-missing databases fail
+without falling back or creating an empty database. Qualified references must
+agree with a selected local graph; matching IDs in another graph cannot resolve
+through it. Reads through the union return qualified identities.
+
+Call `recall_graphs` to discover selectors. `cwd` recommends the deepest
+registered ancestor; `query` filters graph names, project names, roots and
+descriptions. `limit` defaults to 30 (1–100), `offset` defaults to zero, and
+`inventory.nextOffset` supports paging. Missing databases are reported without
+being opened. Registry additions are visible to an existing connection.
+
+```json
+{"cwd":"/path/to/project","limit":1}
+```
+
+Use the returned `recommended.graph` on subsequent calls, for example:
+
+```json
+{"task":"verify the transaction fix","graph":"my-project","words":900}
+```
+
+Writes return a `routing` receipt with the actual graph and database path;
+status includes routing and compile reports `scope` within its word budget.
+All routed responses also expose `_meta["recall/routing"]` for clients. Union
+writes, derived health/DAG writes, program execution and evaluation runs are
+rejected before dispatch. Storage and program-run history require a specific
+local graph. The union's cell expansion does not mutate salience.
+
+The server's initialization instructions explain this workflow. Existing
+connections retain their loaded runtime and tool schemas until restarted;
+use the routed CLI while an older connection lacks `graph`.
 
 Point an MCP client at the `recall-mcp` binary. Example client configuration:
 
@@ -31,7 +68,7 @@ Point an MCP client at the `recall-mcp` binary. Example client configuration:
     "recall": {
       "command": "recall-mcp",
       "env": {
-        "RECALL_DB": "/path/to/project/.recall/store.sqlite3"
+        "RECALL_DB": "/path/to/recall-home/db/project.sqlite3"
       }
     }
   }
@@ -133,6 +170,14 @@ Example call: `{ "query": "routing decision", "limit": 5 }`
 
 Semantic (vector, cosine similarity) search over stored embeddings.
 
+Only active cells with vectors from the query's exact embedding backend and
+dimension are eligible. Inactive cells and orphan vectors do not consume result
+slots. After switching providers or models, reindex to make older cells eligible;
+equal vector dimensions alone do not make different models comparable.
+Empty or purely procedural requests return no matches, as do zero query
+vectors. Similarity ranks candidates; it does not establish factual support or
+guarantee that a substantive question has an answer in memory.
+
 Parameters:
 - `query` (string, required)
 - `limit` (number, optional, default 10)
@@ -150,6 +195,9 @@ that endpoint. If the HTTP call fails or returns an unusable payload, indexing
 falls back to `hash:v1` for that cell and a warning is written to stderr.
 Cells are embedded automatically on admission; a store migrated from an older
 version may need its cells re-indexed before semantic search returns hits.
+Secret-marked cells always use local hash embeddings and are never sent to the
+HTTP embedding provider by admission or reindexing. This does not encrypt the
+primary SQLite record; secrets belong in the encrypted side store.
 
 Example call: `{ "query": "why did we pick sqlite", "limit": 5, "minScore": 0.2 }`
 
@@ -158,7 +206,29 @@ Example call: `{ "query": "why did we pick sqlite", "limit": 5, "minScore": 0.2 
 Compiles a budgeted context packet for a task: a ranked, ID-first summary of
 relevant memory, active beliefs, conflicts, dependencies, risks, tasks, cell
 state, standing programs, translated references, and health signals, trimmed
-to fit a word budget.
+to fit a word budget. Before ranking, context-only procedural/rating filler is
+removed and the remaining canonical query anchors must meet the same
+distinct-term coverage gate as CLI compile (one match for a one-anchor task,
+two for two to five anchors, three for longer tasks). A prompt with no concrete
+anchor returns a loud miss, and nonqualifying cells cannot seed graph
+traversal. The name Recall is retained when it is the task subject, while
+operating instructions such as `using Recall` are removed. Single-topic
+requests prefer matches in handles, titles, tags, and summaries, falling back
+to bodies when those fields have no matches. Authored entity tags within the
+candidate pool disambiguate a named subject from incidental mentions. Imported code symbols are
+discounted for ordinary tasks, with explicit symbol/file lookups preserved.
+Checked/tested/external references with source links keep ordinary lexical
+weight in task packets. Explicit identifiers, numeric issue/instance cues, and
+source filenames constrain seeds before limits: at least one of the named
+identifiers must match literally, including identifiers beyond the first eight
+ranking terms. Bare quantities and years do not impose that constraint.
+The packet reports `identifier_anchors`; graph dependencies may still expand
+beyond those identifiers. Primary rows and expansion entries expose
+`updated(YYYY-MM-DD)`, the record update date, not a claim-validity date.
+Expand the relevant evidence and resolve correction relationships before
+answering; lexical coverage alone does not establish relevance or sufficiency.
+Health findings inspect the selected and graph-reachable cells directly;
+future review/expiry deadlines do not by themselves mark cells stale.
 
 Parameters:
 - `task` (string, required): the objective to compile context for
@@ -186,9 +256,12 @@ naming what populates them (for example
 `- none (populated by contradicts edges)`). The `expansion_handles` section is
 a categorized index, one line per cell: category (decisions, beliefs, tasks,
 and so on), then the handle, the quoted title, and the full key in brackets,
-so nothing has to be expanded blind. When the packet exceeds the word budget,
-sections are trimmed from the back in a fixed order (reference parameters
-first, standing programs never trimmed) until it fits.
+so nothing has to be expanded blind. The budget counts the entire rendered
+text, including headings and bullets. Optional detail and secondary index
+entries are trimmed before primary retrieval rows. Conflicts, risks, stale
+warnings, inactive dependencies, and standing programs remain protected. If
+the audit skeleton and protected routes cannot fit, `compiler_state` reports
+the exact `budget_overflow_words` instead of silently undercounting the packet.
 
 Example call: `{ "task": "decide on the storage backend", "words": 600 }`
 
@@ -199,12 +272,29 @@ unique), handle, or graph-qualified address.
 
 Parameters:
 - `idOrAddress` (string, required; `id` is accepted as an alias)
+- `summary` (boolean, optional, default false): omit the cell body
+- `neighborLimit` (integer, optional, default 20, maximum 100)
+- `neighborOffset` (integer, optional, default 0): page through relationships
 
-Returns: `{ id, handle, kind, title, body, scores, status, edgesOut }`. An
-ambiguous id prefix (matching more than one cell) raises an error rather than
-returning silently the first match.
+Returns the original `id`, `handle`, `kind`, `title`, `body`, `scores`,
+`status`, and `edgesOut` fields, plus summary, flags, tags, scope, provenance,
+source references, policy, timestamps, lineage, programs and footprint.
+`relationships` contains compact neighbor identities, statuses, effective
+confidence, direction, relation and weight. Active replacements and challenges
+sort first. `neighborhood` reports total links and `nextOffset` (null at the end).
+Neighbor bodies are expanded only by another explicit read.
+
+Append `#field.path` to return only `{ id, handle, status, requestedField }`,
+where `requestedField` includes the exact value. `#content.summary`,
+`#content.title`, and `#content.body` alias the flat content fields. Unknown
+fields raise an error. Full `recall://cell/<graph>/<id>` addresses also resolve.
+Ambiguous prefixes or handles raise an error. On a federated store, a graph
+qualifier is never discarded to try a different graph. Selected MCP graphs and
+known CLI project stores enforce the same identity boundary.
 
 Example call: `{ "idOrAddress": "obs_a1b2" }`
+
+Exact field: `{ "idOrAddress": "obs_a1b2#content.summary" }`
 
 ### recall_ref
 
@@ -293,7 +383,8 @@ Parameters:
 - `confidence` (number, required; must be in `(0, 1]`). Confidence above 0.7
   is attenuated unless the proposal carries `verification`, `sourceRefs`, or
   a weighted supports edge.
-- `value` (number, optional): a finite reading this cell measures.
+- `value` (number or null, optional): a finite reading this cell measures; null
+  means no measurement.
   Superseding the prior reading extends the numeric series `recall_deltas`
   walks.
 - `topics` (array of strings, optional)
@@ -320,14 +411,20 @@ on accepted writes. `id` is the new or existing cell's key: an active cell
 with the same kind and title (titles compare case- and
 whitespace-insensitively) and an identical body is deduplicated rather than
 duplicated, and `accepted` is still `true` with a warning noting the dedup.
+An explicit `supersedes` edge to an active record takes precedence over text
+deduplication: metadata-only corrections must still create their replacement
+and retire the named prior record. Link the current active record when making
+such a correction. Replaying a completed correction can deduplicate normally.
 `issues` is populated only when `accepted` is `false`.
 
 `guidance` is computed against the store at admit time and never persisted:
 
 - `candidateEdges`: up to three similar active cells the new cell does not
   already link, each with the target's key, handle, title, and kind, a
-  suggested `relation` (`supports`, `supersedes`, or `depends_on`), its
-  lexical score, and a reason.
+  `relation`, lexical score, and reason. Similarity alone returns `relation: null`;
+  the writer must inspect the records before choosing an evidence or dependency
+  relationship. Same-kind near-duplicates may conditionally suggest `supersedes`.
+  Candidates need up to two distinct matches in subject fields, not just bodies.
 - `matchingPrograms`: up to five existing standing programs whose target
   already selects the new cell, each `{ key, handle, title, operation }`.
   Naming a program in the proposal's `programs` field makes the attachment
@@ -375,8 +472,8 @@ verification, so the response also shows the evidence hint):
         "handle": "dec_6390",
         "title": "Use SQLite WAL mode for the event store",
         "kind": "dec",
-        "relation": "supports",
-        "reason": "related active cell; a supports edge records why they belong together",
+        "relation": null,
+        "reason": "related active cell; similarity is not evidence of support, contradiction or dependency; inspect before choosing a relationship",
         "score": 0.0000037300670853467745
       },
       {
@@ -384,8 +481,8 @@ verification, so the response also shows the evidence hint):
         "handle": "bel_7c4e",
         "title": "WAL checkpoints stall under heavy write load",
         "kind": "bel",
-        "relation": "supports",
-        "reason": "evidence for this claim raises its effective confidence (use contradicts instead if it disputes it)",
+        "relation": null,
+        "reason": "related claim; inspect both records to determine whether this supports or contradicts it, or establishes no evidence relationship",
         "score": 0.00000140857297883885
       }
     ],
@@ -551,9 +648,28 @@ critical warnings, and suggested next actions.
 Parameters:
 - `derive` (boolean, optional, default false): admit a day-bucketed witness
   cell summarizing the report
+- `detail` (`"summary"` or `"full"`, optional, default `"summary"`): choose
+  compact findings for routine use or complete findings for an explicit audit
 
-Returns: the full `MemoryHealthReport` object: `{ createdAt, stats, provenance, beliefs, stale, contradictions, dangling, criticalWarnings, nextActions }`.
+Returns the `MemoryHealthReport` fields: `{ createdAt, stats, provenance, beliefs, stale, contradictions, dangling, criticalWarnings, nextActions }`.
+The default adds `detail: "summary"`, complete `findingCounts`, and explicit
+`omittedFindings` counts. It shows up to eight beliefs, stale findings, examples
+of each challenge relation, unresolved targets, critical warnings, and producers.
+Titles and review text are previews; retained stable IDs support exact expansion.
+Provenance aggregate metrics and unresolved-edge totals still use every analyzed
+record. `detail: "full"` returns the original complete report shape and titles;
+its unresolved-target examples retain their existing ten-example bound.
+The report analyzes every active cell in the selected store; `provenance.totalCells`
+records its coverage. Context compilation uses task-scoped health instead.
+The legacy `contradictions` array combines authored `contradicts` and operational
+`concerns` findings; use each finding's `relation`. Counts and review actions in
+context packets distinguish them. A concern does not assert that the target is
+false, and an authored contradiction is not an independently established proof.
+The legacy `dangling` object includes `byReason: { missing, ambiguous }` and a
+`reason` on each example. Ambiguous targets are reported without guessing or
+modifying edges. Other lookup errors still fail instead of becoming findings.
 With `derive: true`, a `derived: { accepted, duplicateOf }` field is appended.
+Derivation always uses the complete analysis, independently of the display mode.
 Because the derivation key is bucketed by calendar day (UTC), only the first
 `derive: true` call on a given day admits a new witness cell; later calls the
 same day report `duplicateOf` regardless of whether the report content

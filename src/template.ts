@@ -39,7 +39,7 @@ export const WRITE_TEMPLATE = {
   hyperedges: "[{id: existing-hyperedge-id, role, weight}] bundle memberships to join; create bundles with hyperedge add",
   summary: "optional short summary",
   owner: "actor id",
-  project: "project slug for routing",
+  project: "logical project scope tag, not a database selector; use MCP graph when advertised or the routed CLI",
   tenant: "tenant id",
 } as const;
 
