@@ -139,6 +139,13 @@ export class SqliteStore implements Store {
     const { edgesOut, ...rest } = cell; // edges go to their own table, not the blob
     const json = JSON.stringify(rest);
     this.atomic(() => {
+      // Read the stored text before replacing the row. A write that leaves
+      // every indexed field as it was (a re-score, a salience bump, an edge
+      // change) must not touch the full-text index: `key` is an unindexed FTS
+      // column, so each rewrite scans the index to delete the old row and then
+      // appends a new segment. A maintenance tick over n cells was therefore
+      // quadratic and re-wrote the whole index every pass.
+      const textUnchanged = this.ftsEnabled && this.indexedTextUnchanged(cell);
       this.db
         .prepare(
           `INSERT OR REPLACE INTO cells (key, handle, kind, content_key, status, json)
@@ -154,8 +161,23 @@ export class SqliteStore implements Store {
         ins.run(e.source, e.relation, e.target, e.weight);
       }
 
-      this.indexCell(cell);
+      if (!textUnchanged) this.indexCell(cell);
     });
+  }
+
+  // True only when a row for this key already exists AND every field the
+  // index stores matches it. A new key, or any difference, re-indexes.
+  private indexedTextUnchanged(cell: Cell): boolean {
+    const row = this.db.prepare(`SELECT json FROM cells WHERE key = ?`).get(cell.key) as
+      | { json: string }
+      | undefined;
+    if (!row) return false;
+    const stored = JSON.parse(row.json) as Cell;
+    return stored.handle === cell.handle
+      && stored.title === cell.title
+      && (stored.summary ?? "") === (cell.summary ?? "")
+      && stored.body === cell.body
+      && indexTags(stored) === indexTags(cell);
   }
 
   // Reserve the writer before any read so a concurrent WAL writer cannot make
