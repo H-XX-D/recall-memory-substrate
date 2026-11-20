@@ -268,6 +268,10 @@ export function programRunToProposal(program: Cell, run: ProgramRun): WritePropo
     body: JSON.stringify({ program: program.handle, run }, null, 2),
     confidence: 0.72,
     owner: `program:${program.handle}`,
+    // The runtime wrote this, not a model. Without it build.ts defaults the
+    // origin to "llm", which misreports provenance and applies the LLM trust
+    // discount to a deterministic computation (evals.ts sets the same).
+    origin: "program",
     topics: ["program", run.operation, ...program.tags.topics],
     entities: [program.handle, ...run.memberKeys.slice(0, 8)],
     sourceRefs: [`recall://cell/${program.key}`, ...run.memberKeys.map((key) => `recall://cell/${key}`)],

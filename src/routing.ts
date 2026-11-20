@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, parse, resolve, sep } from "node:path";
 
 export interface ProjectRecord {
   slug: string;
@@ -217,6 +217,75 @@ export function localGraphPaths(
     out.push({ graph, path: member.path });
   }
   return out;
+}
+
+export interface PruneReport {
+  applied: boolean;
+  pruned: ProjectRecord[];
+  orphaned: ProjectRecord[];
+  unreachable: ProjectRecord[];
+}
+
+// A registration is dead only when BOTH its root and its database are gone:
+// nothing routes to it and it holds no memory, so removing the row loses
+// nothing. Everything else is kept:
+//   orphaned     root gone, database present. The memory is the asset; the
+//                union still reads it. Reported so the user can re-home it.
+//   unreachable  root or database sits on a volume that is not mounted.
+//                Absence there proves nothing, so it is never pruned.
+// Prune only ever deletes registry rows. It never deletes a database file.
+export function pruneProjects(
+  options: { registryDb?: string; apply?: boolean; volumesRoot?: string } = {},
+): PruneReport {
+  const registryDb = options.registryDb ?? registryDbPath();
+  const volumesRoot = options.volumesRoot ?? "/Volumes";
+  const report: PruneReport = { applied: options.apply === true, pruned: [], orphaned: [], unreachable: [] };
+  for (const project of listProjects(registryDb)) {
+    if (onMissingVolume(project.rootPath, volumesRoot) || onMissingVolume(project.dbPath, volumesRoot)) {
+      report.unreachable.push(project);
+    } else if (existsSync(project.rootPath)) {
+      continue;
+    } else if (existsSync(project.dbPath)) {
+      report.orphaned.push(project);
+    } else {
+      report.pruned.push(project);
+    }
+  }
+  if (report.applied && report.pruned.length > 0) {
+    const db = new DatabaseSync(registryDb);
+    try {
+      const remove = db.prepare("DELETE FROM projects WHERE slug = ?");
+      for (const project of report.pruned) remove.run(project.slug);
+    } finally {
+      db.close();
+    }
+  }
+  return report;
+}
+
+// True when the path lives under <volumesRoot>/<name>/ and that mount point
+// is absent, or when its filesystem root (a Windows drive) is absent.
+function onMissingVolume(path: string, volumesRoot: string): boolean {
+  const target = resolve(path);
+  if (!existsSync(parse(target).root)) return true;
+  for (const base of new Set([resolve(volumesRoot), canonicalPath(volumesRoot)])) {
+    const prefix = base.endsWith(sep) ? base : `${base}${sep}`;
+    if (!target.startsWith(prefix)) continue;
+    const volume = target.slice(prefix.length).split(sep)[0];
+    if (volume && !existsSync(join(base, volume))) return true;
+  }
+  return false;
+}
+
+/** Union members that can actually be read: home plus every project whose database exists. */
+export function readableGraphPaths(
+  env: NodeJS.ProcessEnv = process.env,
+  registryDb = registryDbPath(env),
+  homeDb = homeDbPath(env),
+): Array<{ graph: string; path: string }> {
+  return localGraphPaths(env, registryDb, homeDb).filter(
+    member => resolve(member.path) === resolve(homeDb) || member.path === ":memory:" || existsSync(member.path),
+  );
 }
 
 function ensureProjectsTable(db: DatabaseSync): void {

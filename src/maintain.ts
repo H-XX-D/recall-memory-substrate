@@ -9,12 +9,13 @@
 // of the leg's normal shape, and the pass continues to the next leg. A
 // maintenance pass must not die halfway: a broken eval suite should not
 // prevent the operator tick, health witness, or reindex from running.
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { analyzeMemory, memoryHealthToProposal } from "./analysis.js";
 import { memoryHealthDerivationKey, deriveAdmit } from "./derivation.js";
 import { defaultEvalSuite, runEvalAndDerive } from "./evals.js";
 import { runOperatorCycle } from "./operator.js";
-import { localGraphPaths } from "./routing.js";
+import { homeDbPath, localGraphPaths } from "./routing.js";
 import { reindexSemantic } from "./semantic.js";
 import { SqliteStore } from "./store.js";
 import type { AdmissionResult } from "./types.js";
@@ -57,6 +58,14 @@ export interface MaintainOpenError {
   graph: string;
   dbPath: string;
   openError: string;
+}
+
+// A registered graph whose database file does not exist. Reported, never
+// created: see maintainAll.
+export interface MaintainSkipped {
+  graph: string;
+  dbPath: string;
+  skipped: string;
 }
 
 // Runs the fixed engine order (operator -> eval -> health -> reindex) over a
@@ -134,14 +143,27 @@ export function maintainStore(store: SqliteStore, graph: string, now: Date): Mai
 // openError and moves on to the next graph, so one corrupt or locked project
 // database cannot take down maintenance for every other graph, home
 // included, in an unattended sweep.
-export function maintainAll(env: NodeJS.ProcessEnv, now: Date): Array<MaintainResult | MaintainOpenError> {
+export function maintainAll(
+  env: NodeJS.ProcessEnv,
+  now: Date,
+): Array<MaintainResult | MaintainOpenError | MaintainSkipped> {
   const graphs = localGraphPaths(env);
+  const home = resolve(homeDbPath(env));
   const seen = new Set<string>();
-  const results: Array<MaintainResult | MaintainOpenError> = [];
+  const results: Array<MaintainResult | MaintainOpenError | MaintainSkipped> = [];
   for (const { graph, path } of graphs) {
     const resolved = resolve(path);
     if (seen.has(resolved)) continue;
     seen.add(resolved);
+
+    // Opening a SqliteStore creates the file. A registration with no database
+    // has nothing to maintain, and materializing one per dead registration
+    // leaves empty stores that every later union read must open. Home is the
+    // default writable local, so it is still opened unconditionally.
+    if (resolved !== home && path !== ":memory:" && !existsSync(path)) {
+      results.push({ graph, dbPath: path, skipped: "no database" });
+      continue;
+    }
 
     let store: SqliteStore;
     try {

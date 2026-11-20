@@ -204,8 +204,12 @@ test("maintainAll iterates localGraphPaths across two temp graphs, dedups by res
   try {
     const recallHome = join(tmp, "recall-home");
     const registry = join(recallHome, "db", "registry.sqlite3");
-    registerProject({ root: join(tmp, "repoA") }, NOW.toISOString(), registry);
-    registerProject({ root: join(tmp, "repoB") }, NOW.toISOString(), registry);
+    // Each project has a store on disk, as `recall project init` leaves it.
+    // A registration with no database is skipped, not created: see
+    // registry-hygiene.test.ts.
+    for (const name of ["repoA", "repoB"]) {
+      new SqliteStore(registerProject({ root: join(tmp, name) }, NOW.toISOString(), registry).dbPath).close();
+    }
 
     const env = { RECALL_HOME: recallHome } as NodeJS.ProcessEnv;
     const results = maintainAll(env, NOW);
@@ -214,8 +218,8 @@ test("maintainAll iterates localGraphPaths across two temp graphs, dedups by res
     const graphs = results.map((r) => r.graph).sort();
     assert.deepEqual(graphs, ["home", "repoa", "repob"]);
     for (const r of results) {
-      assert.ok(!("openError" in r));
-      if (!("openError" in r)) {
+      assert.ok(!("openError" in r) && !("skipped" in r));
+      if (!("openError" in r) && !("skipped" in r)) {
         assert.equal(typeof r.reindexed, "number");
       }
     }
@@ -245,8 +249,8 @@ test("maintainAll continues past a project whose store fails to open, and still 
     assert.ok(home && repoA);
 
     assert.equal(home.graph, "home");
-    assert.ok(!("openError" in home));
-    if (!("openError" in home)) {
+    assert.ok(!("openError" in home) && !("skipped" in home));
+    if (!("openError" in home) && !("skipped" in home)) {
       assert.ok("ticked" in home.operator);
       assert.ok("passed" in home.eval || "error" in home.eval);
       assert.ok("accepted" in home.health || "error" in home.health);
@@ -274,7 +278,7 @@ test("maintainAll survives a corrupt home store: projects still enumerate and ge
   try {
     const recallHome = join(tmp, "recall-home");
     const env = { RECALL_HOME: recallHome } as NodeJS.ProcessEnv;
-    registerProject({ root: join(tmp, "repoA") }, NOW.toISOString(), registryDbPath(env));
+    new SqliteStore(registerProject({ root: join(tmp, "repoA") }, NOW.toISOString(), registryDbPath(env)).dbPath).close();
 
     // A directory in place of home.sqlite3 makes home's store unopenable.
     mkdirSync(homeDbPath(env), { recursive: true });
@@ -292,8 +296,8 @@ test("maintainAll survives a corrupt home store: projects still enumerate and ge
     }
 
     assert.equal(repoA.graph, "repoa");
-    assert.ok(!("openError" in repoA));
-    if (!("openError" in repoA)) {
+    assert.ok(!("openError" in repoA) && !("skipped" in repoA));
+    if (!("openError" in repoA) && !("skipped" in repoA)) {
       assert.ok("ticked" in repoA.operator);
       assert.ok("passed" in repoA.eval || "error" in repoA.eval);
       assert.ok("accepted" in repoA.health || "error" in repoA.health);

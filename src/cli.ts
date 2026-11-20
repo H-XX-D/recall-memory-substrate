@@ -44,6 +44,8 @@ import {
   homeDbPath,
   listProjects,
   localGraphPaths,
+  pruneProjects,
+  readableGraphPaths,
   registerProject,
   registryDbPath,
   resolveDbForSlug,
@@ -144,6 +146,10 @@ export function runCli(argv: string[], options: RunCliOptions = {}): number {
 
     if (command === "project" && (!subcommand || subcommand === "list")) {
       outJson(out, { projects: listProjects(registryDbPath(env)) });
+      return 0;
+    }
+    if (command === "project" && subcommand === "prune") {
+      outJson(out, pruneProjects({ registryDb: registryDbPath(env), apply: args.apply }));
       return 0;
     }
     if ((command === "project" && subcommand === "where") || command === "where") {
@@ -970,9 +976,17 @@ function routeOutput(route: Route, env: NodeJS.ProcessEnv): Record<string, unkno
   };
   if (route.slug) out.slug = route.slug;
   if (route.scope === "home") {
-    const locals = localGraphPaths(env, registryDbPath(env));
+    // Count what a union read actually opens. A registration without a
+    // database contributes nothing, so reporting it as a member overstates
+    // the union and hides registry debris.
+    const locals = readableGraphPaths(env, registryDbPath(env));
     out.unionMembers = locals.length;
     out.locals = locals.map((member) => member.graph);
+    const dead = pruneProjects({ registryDb: registryDbPath(env) }).pruned.length;
+    if (dead > 0) {
+      out.deadRegistrations = dead;
+      out.hint = "recall project prune lists registrations with no root and no database; add --apply to remove them";
+    }
   }
   return out;
 }
@@ -1091,6 +1105,7 @@ function helpText(): string {
 Commands:
   recall project init [--slug name] [--description text] [--root path] [--db path]
   recall project list
+  recall project prune [--apply]                  drop registrations with no root and no database (dry run by default; never deletes a database)
   recall project where
   recall where
   recall status [--db path] [--project slug]

@@ -68,11 +68,85 @@ export function compile(
   const limit = opts.limit ?? 10;
   const terms = contextSearchTerms(query);
   const anchors = contextAnchorTerms(query);
-  const hits = diversifyContextHits(store, terms, contextHits(store, terms, limit, anchors), limit, anchors);
+  const collapsed = collapsedContextHits(store, terms, limit, anchors).hits;
+  const hits = collapseProgramWitnesses(store, diversifyContextHits(store, terms, collapsed, limit, anchors)).hits;
   const lines = hits.map((h) =>
     renderMiniIndexLine(h.cell, { expand: h.cell.flags.requiresReview }),
   );
   return { hits, lines };
+}
+
+// A standing program writes one witness cell per trip, and each stays active.
+// They share the program's title and tags, so for any query near the
+// program's topic they match as a block and push authored memory out of the
+// packet. A packet needs the program's current read, not its run log: keep
+// the newest matching witness per program, at the rank of the best one. The
+// log stays reachable through `recall program runs <handle>`.
+function programWitnessGroup(cell: Cell): string | undefined {
+  if (!cell.owner.startsWith("program:")) return undefined;
+  return cell.edgesOut.find((edge) => edge.relation === "derived_from")?.target;
+}
+
+const newerWitness = (a: Cell, b: Cell): boolean =>
+  a.createdAt > b.createdAt || (a.createdAt === b.createdAt && a.key < b.key);
+
+// The newest run is read from the program's incoming derived_from edges, not
+// from the fetched hits: with a small limit the newest witness can rank below
+// the fetch window, and an older run would then pass as the current read.
+function newestProgramWitness(store: Store, group: string, fallback: Cell): Cell {
+  let newest = fallback;
+  for (const link of store.neighbors(group)) {
+    if (link.direction !== "in" || link.edge.relation !== "derived_from") continue;
+    if (link.cell.status !== "active" || programWitnessGroup(link.cell) !== group) continue;
+    if (newerWitness(link.cell, newest)) newest = link.cell;
+  }
+  return newest;
+}
+
+function collapseProgramWitnesses<T extends SearchHit>(store: Store, hits: T[]): { hits: T[]; collapsed: number } {
+  const emitted = new Set<string>();
+  const out: T[] = [];
+  for (const hit of hits) {
+    const group = programWitnessGroup(hit.cell);
+    if (group === undefined) {
+      out.push(hit);
+      continue;
+    }
+    if (emitted.has(group)) continue;
+    emitted.add(group);
+    const cell = newestProgramWitness(store, group, hit.cell);
+    if (cell.key === hit.cell.key) {
+      out.push(hit);
+    } else {
+      // Keep the rank the program earned; refresh fields derived from the cell.
+      const swapped = { ...hit, cell } as T & { effectiveConfidence?: number; challenged?: boolean };
+      if ("effectiveConfidence" in hit) swapped.effectiveConfidence = cell.scores.effective;
+      if ("challenged" in hit) swapped.challenged = cell.scores.effective < cell.scores.conf * 0.5;
+      out.push(swapped);
+    }
+  }
+  // A swapped-in newest run may also be present further down as its own hit.
+  const seenKeys = new Set<string>();
+  const unique = out.filter((hit) => !seenKeys.has(hit.cell.key) && seenKeys.add(hit.cell.key));
+  return { hits: unique, collapsed: hits.length - unique.length };
+}
+
+// Collapsing can leave a packet short while more matches exist below the
+// fetch limit, so widen the fetch until the packet fills or the store runs
+// out. Bounded: three rounds, each three times wider.
+function collapsedContextHits(
+  store: Store,
+  terms: string[],
+  limit: number,
+  anchors: string[],
+): { hits: SearchHit[]; collapsed: number } {
+  let fetch = limit;
+  let result = collapseProgramWitnesses(store, contextHits(store, terms, fetch, anchors));
+  for (let round = 0; round < 3 && result.collapsed > 0 && result.hits.length < limit; round++) {
+    fetch *= 3;
+    result = collapseProgramWitnesses(store, contextHits(store, terms, fetch, anchors));
+  }
+  return { hits: result.hits.slice(0, limit), collapsed: result.collapsed };
 }
 
 // Keep lexical relevance as the main route. Up to two additional routes
@@ -156,7 +230,8 @@ export function compileContext(
   const minimumShouldMatch = contextMinimumShouldMatch(queryTerms.length);
 
   // Wide candidate pool: fetch 30 hits so fusion has room to reorder.
-  const wideHits = contextHits(store, queryTerms, 30, anchors);
+  const wide = collapsedContextHits(store, queryTerms, 30, anchors);
+  const wideHits = wide.hits;
   const allKeys = wideHits.map((h) => h.cell.key);
   const dm = degreeMap(store, allKeys);
   const candidates = wideHits.map((h) => ({
@@ -164,12 +239,14 @@ export function compileContext(
     bm25: h.score,
     degree: dm.get(h.cell.key) ?? 0,
   }));
-  const fusedHits: RankedHit[] = diversifyContextHits(store, queryTerms, fuseCandidates(
+  // The recent-subject route can reintroduce an older run of a program whose
+  // newest run is already selected, so collapse once more after it.
+  const fusedHits: RankedHit[] = collapseProgramWitnesses(store, diversifyContextHits(store, queryTerms, fuseCandidates(
     candidates,
     limit,
     now,
     { kindLexicalFactor: TASK_CONTEXT_KIND_FACTOR, taskQuery: objective },
-  ), limit, anchors);
+  ), limit, anchors)).hits;
   const graphDepth = Math.max(0, Math.min(4, opts.graphDepth ?? 2));
   const walked = walkAuthoredGraph(store, fusedHits.map((hit) => hit.cell), graphDepth, Math.max(limit * 3, 12));
 
@@ -182,6 +259,9 @@ export function compileContext(
       `retrieval=${stats.lexicalBackend}; query="${trimWords(objective, 24)}"; query_terms=${queryTerms.length}; minimum_should_match=${minimumShouldMatch}; selected_cells=${fusedHits.length}; recent_subject_slots=${queryTerms.length >= 2 ? Math.max(0, Math.min(2, Math.floor(limit / 4))) : 0}; budget_words=${budget}`,
       `graph=cells:${stats.cells}, active:${stats.activeCells}, edges:${stats.edges}, indexed:${stats.indexedCells}`,
       `graph_walk=seeded:${fusedHits.length}, discovered:${walked.length}, depth:${graphDepth}; authored edges are the compile map`,
+      ...(wide.collapsed > 0
+        ? [`program_witnesses=collapsed:${wide.collapsed}; newest matching run kept per program; run log via recall program runs <handle>`]
+        : []),
       "policy=ids-first; lexical hits are entry nodes; follow expansion_handles for exact fields",
     ],
     relevantMemory: [],
