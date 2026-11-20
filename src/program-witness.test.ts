@@ -101,7 +101,10 @@ test("compile keeps only the newest witness of a program and still fills the pac
       ));
     }
 
-    const result = compile(store, "disk storage monitor", { limit: 3 });
+    // "watch tripped" appears only in witness titles, so the three best raw
+    // hits are all witnesses: collapsing leaves one, and the packet fills only
+    // if compile fetches further down.
+    const result = compile(store, "watch tripped disk storage monitor", { limit: 3 });
 
     const fromProgram = result.hits.filter(hit => witnessProgram(hit.cell) === watch.program.key);
     assert.ok(fromProgram.length <= 1, `packet holds ${fromProgram.length} witnesses of one program`);
@@ -127,6 +130,49 @@ test("compileContext reports how many repeated witnesses it collapsed", () => {
     assert.ok(
       packet.compilerState.some(line => /program_witnesses=collapsed:5\b/.test(line)),
       `compiler_state does not account for the collapsed runs: ${packet.compilerState.join(" | ")}`,
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test("a superseded run is never chosen as a program's current read", () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    const watch = addWatch(store, "1", "Disk storage monitor", ["storage", "disk"]);
+    const witnesses = trip(store, watch, 4, 1);
+    const retired = witnesses.at(-1)!;
+    store.put({ ...store.get(retired.key)!, status: "superseded" });
+
+    const result = compile(store, "watch tripped disk storage monitor", { limit: 10 });
+
+    const kept = result.hits.filter(hit => witnessProgram(hit.cell) === watch.program.key);
+    assert.equal(kept.length, 1);
+    assert.equal(kept[0]!.cell.key, witnesses.at(-2)!.key, "an inactive run was surfaced as current");
+  } finally {
+    store.close();
+  }
+});
+
+test("naming the program does not bring an older run back through the recent-subject route", () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    const watch = addWatch(store, "1", "Disk storage monitor", ["storage", "disk"]);
+    const witnesses = trip(store, watch, 5, 1);
+
+    // Witnesses carry the program handle as an entity, so a query that names
+    // the handle makes every run eligible for the two recent-subject slots.
+    const query = `${watch.program.handle} disk storage monitor`;
+    const result = compile(store, query, { limit: 10 });
+    const packet = compileContext(store, query, { includeHealth: false }, new Date(at(60)));
+
+    const kept = result.hits.filter(hit => witnessProgram(hit.cell) === watch.program.key);
+    assert.equal(kept.length, 1, "compile repeats a program's runs when the program is named");
+    assert.equal(kept[0]!.cell.key, witnesses.at(-1)!.key);
+    assert.equal(
+      packet.relevantMemory.filter(line => line.includes("drv_program_run_")).length,
+      1,
+      "compileContext repeats a program's runs when the program is named",
     );
   } finally {
     store.close();
