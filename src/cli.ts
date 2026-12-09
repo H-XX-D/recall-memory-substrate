@@ -1109,7 +1109,7 @@ function runGitCommand(
     if (sub === "init") {
       const hook = installPrePushHook(top);
       const pull = hasRemote(top, remote) ? gitPull(store, opts) : null;
-      outJson(out, { ...base, hook: hook.status, hookPath: hook.path, pull });
+      outJson(out, { ...base, hook: hook.status, hookPath: hook.path, ...(hook.chained ? { chainedHook: hook.chained } : {}), pull });
       return 0;
     }
     if (sub === "pull") {

@@ -16,7 +16,7 @@
 // and status only moves forward (active < superseded < annexed).
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync, chmodSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, chmodSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { screenFindings } from "./firewall.js";
 import type { Cell, Edge, Scores, Store, WriteProposal } from "./types.js";
@@ -414,39 +414,72 @@ export function gitPush(store: Store, opts: SyncOptions): PushReport {
 
 // ---------- hook install ----------
 
+/** Where a pre-push hook that Recall did not write is kept once Recall chains to it. */
+export const CHAINED_HOOK = "pre-push.recall-chained";
+
 export function hookScript(): string {
   return [
     "#!/bin/sh",
     HOOK_MARKER,
     "# Sends this repository's Recall memory (refs/recall/memory) along with every",
     "# git push. Never blocks the push; run `recall git push` to see failures.",
+    `# A pre-push hook that was here before Recall is kept as ${CHAINED_HOOK}.`,
+    "# It runs first, with the same arguments and input, and its exit status",
+    "# still decides whether the push goes ahead.",
+    `chained="$(dirname "$0")/${CHAINED_HOOK}"`,
+    'if [ -x "$chained" ]; then',
+    '  "$chained" "$@" || exit $?',
+    "fi",
     '[ "$RECALL_GIT_SYNC" = "1" ] && exit 0',
     "command -v recall >/dev/null 2>&1 || exit 0",
-    'recall git push --remote "$1" >/dev/null 2>&1 || echo "recall: memory sync skipped; run recall git push for details" >&2',
+    'recall git push --remote "$1" >/dev/null 2>&1 </dev/null || echo "recall: memory sync skipped; run recall git push for details" >&2',
     "exit 0",
     "",
   ].join("\n");
 }
 
-export type HookStatus = "installed" | "updated" | "current" | "foreign-hook";
+/**
+ * installed: no pre-push hook was there. chained: a hook Recall did not write
+ * was moved to CHAINED_HOOK and runs first. updated / current: Recall's hook
+ * was there. foreign-hook: a hook Recall did not write is there and the
+ * chained slot already holds a different one, so nothing was touched.
+ */
+export type HookStatus = "installed" | "chained" | "updated" | "current" | "foreign-hook";
 
-export function installPrePushHook(repo: string): { status: HookStatus; path: string } {
+export function installPrePushHook(repo: string): { status: HookStatus; path: string; chained?: string } {
   const raw = git(repo, ["rev-parse", "--git-path", "hooks"]).stdout.trim();
   const dir = isAbsolute(raw) ? raw : join(repo, raw);
   const path = join(dir, "pre-push");
+  const chainedPath = join(dir, CHAINED_HOOK);
   const script = hookScript();
+  const write = () => {
+    writeFileSync(path, script, { mode: 0o755 });
+    chmodSync(path, 0o755);
+  };
+  const chained = existsSync(chainedPath) ? { chained: chainedPath } : {};
   if (existsSync(path)) {
     const current = readFileSync(path, "utf8");
-    if (!current.includes(HOOK_MARKER)) return { status: "foreign-hook", path };
-    if (current === script) return { status: "current", path };
-    writeFileSync(path, script);
-    chmodSync(path, 0o755);
-    return { status: "updated", path };
+    if (!current.includes(HOOK_MARKER)) {
+      if (existsSync(chainedPath)) {
+        // The tool that owns the chained hook wrote the same hook again over
+        // Recall's (git lfs update --force does): it is already kept, so
+        // drop the copy. A different hook is never overwritten.
+        if (readFileSync(chainedPath, "utf8") !== current) return { status: "foreign-hook", path, ...chained };
+        rmSync(path);
+      } else {
+        renameSync(path, chainedPath);
+      }
+      write();
+      return { status: "chained", path, chained: chainedPath };
+    }
+    if (current === script) return { status: "current", path, ...chained };
+    rmSync(path);
+    write();
+    return { status: "updated", path, ...chained };
   }
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, script, { mode: 0o755 });
-  chmodSync(path, 0o755);
-  return { status: "installed", path };
+  write();
+  return { status: "installed", path, ...chained };
 }
 
 export function hookInstalled(repo: string): boolean {

@@ -139,16 +139,32 @@ and at session start `recall git auto` fetches and merges teammates' memory.
 A fresh clone of a repository whose remote already carries
 `refs/recall/memory` joins automatically: the hook is installed and the team's
 memory is merged. Set `RECALL_GIT_SYNC_AUTO=0` to skip the session-start sync.
-An existing pre-push hook that Recall did not write is left alone; `recall git
-init` reports `foreign-hook`, and you can call `recall git push` from it.
+The hook lives in the repository's shared hooks folder, so a `git push` from
+any linked worktree sends the memory too; `recall git push`, `pull` and `auto`
+run from a worktree use the main project's graph.
+
+An existing pre-push hook that Recall did not write (git-lfs installs one) is
+kept, not replaced: `recall git init` moves it to `pre-push.recall-chained`
+and reports `chained`. Recall's hook runs it first with the same arguments and
+input, and if it fails the push stops there, as before; memory is sent only
+after it passes. If the tool that owns that hook writes it again over Recall's,
+the next `recall git init` notices the copy and chains it again. If a
+different hook is there while the chained slot is taken, nothing is touched
+and `init` reports `foreign-hook`.
 
 **Only a repository's own graph is synced.** When the graph a repository
 routes to is rooted at a registered folder above it, `recall git init`,
 `push` and `pull` refuse and `recall git auto` reports `joined: false`, so
 memory from outside the repository is never published to its remote.
 
-Hyperedges, DAG overlays, semantic vectors and run ledgers are not synced;
-run `recall reindex --missing-only` to embed newly pulled cells.
+**The repository is the source of truth.** The graph under the Recall home is
+a local index of `refs/recall/memory`. A fresh clone joins with `recall git
+auto` and rebuilds every shareable cell with no prior local graph, and a
+deleted local graph is restored by `recall git pull`. What is never in the
+repository, and so is lost with the local graph: withheld cells (secret,
+credential-like or `props.localOnly`), hyperedges, DAG overlays, semantic
+vectors, run ledgers and locally derived scores. Run `recall reindex
+--missing-only` to embed newly pulled cells.
 
 ## Reading
 
