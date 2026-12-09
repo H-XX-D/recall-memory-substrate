@@ -112,7 +112,7 @@ test("project routing canonicalizes symlinked roots and cwd paths", () => {
     }
     mkdirSync(join(realRoot, "src"), { recursive: true });
     const project = registerProject({ root: linkRoot, slug: "linked" }, NOW, registry);
-    assert.equal(project.rootPath, realpathSync(realRoot));
+    assert.equal(project.rootPath, realpathSync.native(realRoot));
     assert.equal(whereProject(join(realRoot, "src"), {}, registry).scope, "project");
     assert.equal(resolveDbForCwd(join(linkRoot, "src"), {}, registry), project.dbPath);
   } finally {
