@@ -421,6 +421,7 @@ class SessionGitSyncTest(unittest.TestCase):
         with open(self.log) as f:
             return [line.strip() for line in f if line.strip()]
 
+    @unittest.skipIf(os.name == "nt", "the fake recall binary is a POSIX shell script")
     def test_runs_git_auto_in_the_session_folder(self):
         self._fake()
         folder = os.path.realpath(tempfile.mkdtemp())
@@ -428,6 +429,7 @@ class SessionGitSyncTest(unittest.TestCase):
             self.h.session_git_sync(folder)
         self.assertEqual(self._calls(), [f"{folder}|git auto"])
 
+    @unittest.skipIf(os.name == "nt", "the fake recall binary is a POSIX shell script")
     def test_failure_never_raises(self):
         self._fake(exit_code=3)
         with patch.object(self.h, "recall_bin", return_value=self.fake):
