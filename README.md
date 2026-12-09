@@ -78,6 +78,8 @@ recall git init                     # optional: share this repo's memory with yo
 
 Claude sync installs five hook events (session start, prompt, prompt expansion, tool result, stop) plus MCP registration. Codex sync installs the Recall skill, a `/recall` prompt, MCP registration, an AGENTS.md directive and four hook events under `$CODEX_HOME`; review and trust the hooks with `/hooks` afterward. Sync previews by default and backs up every file it changes.
 
+Every session in a project, including git worktree sessions, shares that project's one graph, and teammates share it through the repository. [Projects, worktrees and team memory](docs/projects.md) covers setup.
+
 You can drive the gate by hand to see what an agent sees:
 
 ```sh
