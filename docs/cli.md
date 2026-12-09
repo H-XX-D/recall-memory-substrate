@@ -32,6 +32,19 @@ Flags: `--slug name` (defaults to a slugified directory name), `--description
 text`, `--root path` (defaults to the current directory), `--db path` (use a
 specific database file instead of the default per-project location).
 
+**Automatic projects.** A session no longer needs `project init`. When the MCP
+server or the SessionStart hook starts in a folder that no registered project
+covers, that folder is registered; inside a git repository the repository's
+top level is registered instead, so every subfolder and every clone share one
+graph. Folders that would capture unrelated work through ancestor routing are
+never registered: the filesystem root, a volume root such as
+`/Volumes/Drive`, a temp root, your home folder and its ancestors, and
+anything inside `RECALL_HOME`. Ordinary CLI commands never register a folder.
+Set `RECALL_AUTO_PROJECT=0` to turn this off.
+
+**`recall project ensure`** applies the same rule on demand to the current
+directory (or `--root path`) and prints the route with `autoRegistered`.
+
 **`recall project list`** prints every registered project as JSON: slug, root
 path, database path, description, and creation time.
 
@@ -45,6 +58,55 @@ invocation would route: which scope it resolved to (`explicit`, `project`, or
 recall where
 recall project where --project my-project
 ```
+
+## Team memory through git
+
+A repository's project graph can travel with the repository. Recall stores the
+shareable cells as git objects under the hidden ref `refs/recall/memory`, one
+JSON file per cell, and pushes that ref to the same remote as the code. It
+never appears in branches, checkouts or pull-request diffs.
+
+```sh
+recall git init      # opt this repository in: registers the repo root, installs the pre-push hook, pulls
+recall git pull      # fetch teammates' memory and merge it into the local graph
+recall git push      # pull, then commit and push this clone's shareable memory
+recall git status    # hook state, local memory commit, shareable and withheld counts
+recall git auto      # what the SessionStart hook runs (see below)
+```
+
+Flags: `--remote name` (default `origin`), `--root path` (default the current
+directory).
+
+**What is shared.** Authored content only: kind, title, body, tags, edges,
+lineage, provenance, stated confidence and status. Scores each machine
+recomputes (effective confidence, currency, salience) and the local project
+slug stay local. Never shared: cells with `sensitivity: "secret"`, cells whose
+text looks like a credential or personal data (the same screen the write gate
+uses), and cells with `props.localOnly: true`. Edges that point at a withheld
+cell are dropped from the shared copy. A cell a clone withholds is never
+overwritten by a teammate's version.
+
+**How clones merge.** For each cell, authored fields come from the newer edit
+(`updatedAt`), edges are the union of both sides, and status only moves
+forward (active, then superseded, then annexed), so a teammate's supersession
+retires the old memory everywhere. The merge is commutative, associative and
+idempotent, so clones converge whatever order they sync in. `recall git push`
+always pulls first and records a merge commit, and retries if a teammate
+pushed in between. Each memory commit names the branch and commit the code was
+on when it was written.
+
+**When sync happens.** Opting in is explicit: nothing is published until
+someone runs `recall git init` in the repository. After that, the pre-push
+hook sends the memory ref with every `git push` (it never blocks the push),
+and at session start `recall git auto` fetches and merges teammates' memory.
+A fresh clone of a repository whose remote already carries
+`refs/recall/memory` joins automatically: the hook is installed and the team's
+memory is merged. Set `RECALL_GIT_SYNC_AUTO=0` to skip the session-start sync.
+An existing pre-push hook that Recall did not write is left alone; `recall git
+init` reports `foreign-hook`, and you can call `recall git push` from it.
+
+Hyperedges, DAG overlays, semantic vectors and run ledgers are not synced;
+run `recall reindex --missing-only` to embed newly pulled cells.
 
 ## Reading
 

@@ -185,10 +185,14 @@ class SessionHookTests(unittest.TestCase):
 
     def hook_env(self, bin_dir: Path | None = None) -> dict[str, str]:
         path = f"{bin_dir or self.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+        # These cases exercise hook mechanics against memory seeded in the home
+        # graph, so session-folder auto projects are off here; the auto case
+        # has its own test with a separate RECALL_HOME.
         return scrubbed_env(
             HOME=str(self.home),
             RECALL_HOME=str(self.recall_home),
             PATH=path,
+            RECALL_AUTO_PROJECT="0",
         )
 
     def run_hook(
@@ -468,6 +472,22 @@ class SessionHookTests(unittest.TestCase):
         )
         self.assertIn("Recent graph activity (last 7d, graph-wide (global memory)):", ctx)
         self.assertIn("# Recall diff (graph-wide) since", ctx)
+
+    def test_session_start_gives_the_session_folder_its_own_graph(self) -> None:
+        fresh_home = self.base / "recall-home-auto"
+        folder = self.base / "auto-session-folder"
+        folder.mkdir(exist_ok=True)
+        env = scrubbed_env(
+            HOME=str(self.home),
+            RECALL_HOME=str(fresh_home),
+            PATH=f"{self.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        )
+        proc = subprocess.run(
+            [sys.executable, str(HOOK)], cwd=str(folder), env=env, text=True,
+            capture_output=True, input=json.dumps({"cwd": str(folder)}), check=False, timeout=60,
+        )
+        ctx = self.hook_context(proc, "SessionStart")
+        self.assertIn("scoped to project 'auto-session-folder'", ctx)
 
     def test_session_start_degrades_when_diff_verb_missing(self) -> None:
         proc = self.run_hook([], {}, env=self.hook_env(bin_dir=self.nodiff_dir))

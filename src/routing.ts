@@ -9,9 +9,10 @@
 // routing chooses the deepest registered ancestor unless RECALL_DB
 // explicitly overrides.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, parse, resolve, sep } from "node:path";
 
 export interface ProjectRecord {
@@ -189,6 +190,75 @@ export function whereProject(
   }
 
   return { scope: "home", dbPath: homeDb, reason: "no registered project ancestor" };
+}
+
+export interface EnsuredRoute extends RoutedDb {
+  /** True only when this call created the project registration. */
+  autoRegistered: boolean;
+}
+
+/**
+ * Why a folder must not become an automatic project, or null when it may.
+ * Routing picks the deepest registered ancestor, so registering home, one of
+ * its ancestors, a volume root, a temp root or Recall's own home would pull
+ * every unrelated folder beneath it into one graph.
+ */
+export function autoProjectExclusion(dir: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  if (env.RECALL_AUTO_PROJECT?.trim() === "0") return "auto projects disabled";
+  const target = canonicalPath(dir);
+  if (parse(target).root === target) return "filesystem root";
+  if (/^\/Volumes\/[^/]+$/.test(target)) return "volume root";
+  const tempRoots = new Set([tmpdir(), "/tmp", "/private/tmp"].map(canonicalPath));
+  if (tempRoots.has(target)) return "temp root";
+  const home = canonicalPath(env.HOME?.trim() || homedir());
+  if (target === home) return "home folder";
+  if (isWithin(home, target)) return "ancestor of home folder";
+  const recallHome = canonicalPath(recallHomeDir(env));
+  if (target === recallHome || isWithin(target, recallHome)) return "inside Recall home";
+  try {
+    if (!statSync(target).isDirectory()) return "not a directory";
+  } catch {
+    return "not a directory";
+  }
+  return null;
+}
+
+/** The top of the git work tree containing dir, or null outside one. */
+export function gitTopLevel(dir: string): string | null {
+  try {
+    const r = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: dir, encoding: "utf8", timeout: 5000 });
+    const top = r.status === 0 ? r.stdout.trim() : "";
+    return top ? canonicalPath(top) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Route a session folder, registering it as a project when nothing covers it.
+ * Precedence: RECALL_DB, then the deepest registered ancestor, then a new
+ * registration (the git top level when the folder is inside a repository,
+ * else the folder itself), then home when the candidate is excluded.
+ */
+export function ensureProjectForCwd(
+  cwd: string,
+  env: NodeJS.ProcessEnv = process.env,
+  registryDb = registryDbPath(env),
+  homeDb = homeDbPath(env),
+  nowIso = new Date().toISOString(),
+): EnsuredRoute {
+  const existing = whereProject(cwd, env, registryDb, homeDb);
+  if (existing.scope !== "home") return { ...existing, autoRegistered: false };
+  const candidate = (existsSync(cwd) && gitTopLevel(cwd)) || cwd;
+  const excluded = autoProjectExclusion(candidate, env);
+  if (excluded) return { ...existing, reason: `${existing.reason}; not auto-registered: ${excluded}`, autoRegistered: false };
+  const project = registerProject({ root: candidate }, nowIso, registryDb);
+  return { scope: "project", dbPath: project.dbPath, reason: `auto-registered ${project.rootPath}`, project, autoRegistered: true };
+}
+
+function isWithin(path: string, ancestor: string): boolean {
+  const prefix = ancestor.endsWith(sep) ? ancestor : `${ancestor}${sep}`;
+  return path.startsWith(prefix);
 }
 
 export function localGraphPaths(

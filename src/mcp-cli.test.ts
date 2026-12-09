@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { registerProject } from "./routing.js";
+import { listProjects, registerProject } from "./routing.js";
 import { SqliteStore } from "./store.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -50,14 +50,14 @@ function firstResponse(stdout: string): any {
   return JSON.parse(line);
 }
 
-test("unregistered cwd falls back to the home store on a cold start", () => {
+test("unregistered cwd falls back to the home store on a cold start when auto projects are off", () => {
   const emptyHome = tempDir();
   const recallHome = join(tempDir(), "rhome");
   const unregisteredCwd = tempDir();
   try {
     const result = runMcpCli({
       cwd: unregisteredCwd,
-      env: { HOME: emptyHome, RECALL_HOME: recallHome },
+      env: { HOME: emptyHome, RECALL_HOME: recallHome, RECALL_AUTO_PROJECT: "0" },
     });
     assert.equal(result.status, 0, result.stderr);
     const response = firstResponse(result.stdout);
@@ -68,6 +68,25 @@ test("unregistered cwd falls back to the home store on a cold start", () => {
     rmSync(emptyHome, { recursive: true, force: true });
     rmSync(dirname(recallHome), { recursive: true, force: true });
     rmSync(unregisteredCwd, { recursive: true, force: true });
+  }
+});
+
+test("a cold start in an unregistered session folder creates its project store under RECALL_HOME only", () => {
+  const emptyHome = tempDir();
+  const recallHome = join(tempDir(), "rhome");
+  const sessionFolder = tempDir();
+  try {
+    const result = runMcpCli({ cwd: sessionFolder, env: { HOME: emptyHome, RECALL_HOME: recallHome } });
+    assert.equal(result.status, 0, result.stderr);
+    const project = listProjects(join(recallHome, "db", "registry.sqlite3"));
+    assert.equal(project.length, 1);
+    assert.ok(project[0]!.dbPath.startsWith(join(recallHome, "db")), project[0]!.dbPath);
+    assert.ok(existsSync(project[0]!.dbPath), "project store created");
+    assert.ok(!existsSync(join(emptyHome, ".recall")), "nothing created under HOME/.recall");
+  } finally {
+    rmSync(emptyHome, { recursive: true, force: true });
+    rmSync(dirname(recallHome), { recursive: true, force: true });
+    rmSync(sessionFolder, { recursive: true, force: true });
   }
 });
 

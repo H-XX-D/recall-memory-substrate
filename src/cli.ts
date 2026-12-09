@@ -50,7 +50,10 @@ import {
   registryDbPath,
   resolveDbForSlug,
   whereProject,
+  ensureProjectForCwd,
+  autoProjectExclusion,
 } from "./routing.js";
+import { exportFiles, gitPull, gitPush, hasRemote, hookInstalled, installPrePushHook, localMemoryTip, repoTopLevel } from "./git-sync.js";
 import { validateProposal } from "./schema.js";
 import {
   crontabEquivalent,
@@ -87,6 +90,7 @@ interface ParsedArgs {
   slug?: string;
   description?: string;
   root?: string;
+  remote?: string;
   file?: string;
   mode?: string;
   out?: string;
@@ -154,6 +158,24 @@ export function runCli(argv: string[], options: RunCliOptions = {}): number {
     }
     if ((command === "project" && subcommand === "where") || command === "where") {
       outJson(out, routeOutput(resolveRoute(args, cwd, env), env));
+      return 0;
+    }
+    if (command === "git") {
+      return runGitCommand(subcommand, args, cwd, env, out, options.now ?? new Date().toISOString());
+    }
+    if (command === "project" && subcommand === "ensure") {
+      const ensured = ensureProjectForCwd(args.root ?? cwd, env, registryDbPath(env), undefined, options.now ?? new Date().toISOString());
+      if (ensured.scope === "project") {
+        ensureDbParent(ensured.dbPath);
+        new SqliteStore(ensured.dbPath).close();
+      }
+      outJson(out, {
+        scope: ensured.scope,
+        dbPath: ensured.dbPath,
+        reason: ensured.reason,
+        ...(ensured.project ? { slug: ensured.project.slug, root: ensured.project.rootPath } : {}),
+        autoRegistered: ensured.autoRegistered,
+      });
       return 0;
     }
     if ((command === "project" && subcommand === "init") || command === "init") {
@@ -860,6 +882,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (arg === "--slug") parsed.slug = requireValue(argv, ++i, arg);
     else if (arg === "--description") parsed.description = requireValue(argv, ++i, arg);
     else if (arg === "--root") parsed.root = requireValue(argv, ++i, arg);
+    else if (arg === "--remote") parsed.remote = requireValue(argv, ++i, arg);
     else if (arg === "--file") parsed.file = requireValue(argv, ++i, arg);
     else if (arg === "--mode") parsed.mode = requireValue(argv, ++i, arg);
     else if (arg === "--out") parsed.out = requireValue(argv, ++i, arg);
@@ -962,6 +985,92 @@ function summarizeDerived(results: AdmissionResult[]): {
     else accepted += 1;
   }
   return { accepted, duplicates, rejected };
+}
+
+// Team memory through git. The repository's top level is this graph's
+// project root; its shareable cells live under refs/recall/memory.
+function runGitCommand(
+  sub: string | undefined,
+  args: ParsedArgs,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  out: (text: string) => void,
+  now: string,
+): number {
+  const start = args.root ?? cwd;
+  const remote = args.remote ?? "origin";
+  const top = repoTopLevel(start);
+  if (sub === "auto") {
+    // Session start: any folder gets its project graph; a repository whose
+    // remote already carries team memory joins it (hook + merge). A repo no
+    // one has opted in stays local, so nothing is published by default.
+    if (!top) {
+      const ensured = ensureProjectForCwd(start, env, registryDbPath(env), undefined, now);
+      outJson(out, { repo: false, scope: ensured.scope, slug: ensured.project?.slug, autoRegistered: ensured.autoRegistered });
+      return 0;
+    }
+  }
+  if (!top) throw new Error(`not inside a git repository: ${start}`);
+  const record = gitProjectFor(top, env, now);
+  ensureDbParent(record.dbPath);
+  const store = new SqliteStore(record.dbPath);
+  try {
+    const opts = { repo: top, remote, project: record.slug, now };
+    const base = { root: record.rootPath, slug: record.slug, dbPath: record.dbPath, remote };
+    if (sub === "init") {
+      const hook = installPrePushHook(top);
+      const pull = hasRemote(top, remote) ? gitPull(store, opts) : null;
+      outJson(out, { ...base, hook: hook.status, hookPath: hook.path, pull });
+      return 0;
+    }
+    if (sub === "pull") {
+      outJson(out, { ...base, ...gitPull(store, opts) });
+      return 0;
+    }
+    if (sub === "push") {
+      outJson(out, { ...base, ...gitPush(store, opts) });
+      return 0;
+    }
+    if (sub === "auto") {
+      if (!hasRemote(top, remote)) {
+        outJson(out, { ...base, repo: true, joined: false, reason: `no remote ${remote}` });
+        return 0;
+      }
+      const pull = gitPull(store, opts);
+      const enabled = pull.remoteHasMemory || localMemoryTip(top) !== null || hookInstalled(top);
+      const hook = enabled ? installPrePushHook(top).status : null;
+      outJson(out, { ...base, repo: true, joined: enabled, hook, pull });
+      return 0;
+    }
+    if (sub === "status") {
+      const { shared, withheld } = exportFiles(store);
+      outJson(out, {
+        ...base,
+        hookInstalled: hookInstalled(top),
+        localTip: localMemoryTip(top),
+        shareable: shared,
+        withheld,
+      });
+      return 0;
+    }
+    throw new Error(`unknown git subcommand: ${sub ?? "(none)"}; expected init, pull, push, auto or status`);
+  } finally {
+    store.close();
+  }
+}
+
+// The repository top level must be its own project so every clone and every
+// subfolder of it share one graph. A registered ancestor (say, a parent
+// workspace folder) does not count: the repo gets its own, deeper project.
+function gitProjectFor(top: string, env: NodeJS.ProcessEnv, now: string) {
+  const registry = registryDbPath(env);
+  const existing = listProjects(registry).find(p => p.rootPath === realpathSync(top));
+  if (existing) return existing;
+  const excluded = autoProjectExclusion(top, env);
+  if (excluded && excluded !== "auto projects disabled") {
+    throw new Error(`refusing to make ${top} a project graph: ${excluded}`);
+  }
+  return registerProject({ root: top }, now, registry);
 }
 
 function ensureDbParent(dbPath: string): void {
@@ -1107,6 +1216,8 @@ Commands:
   recall project list
   recall project prune [--apply]                  drop registrations with no root and no database (dry run by default; never deletes a database)
   recall project where
+  recall project ensure [--root path]             register the folder (or its git top level) unless covered or excluded
+  recall git init|pull|push|status|auto [--remote origin] [--root path]  team memory under refs/recall/memory
   recall where
   recall status [--db path] [--project slug]
   recall storage [--db path] [--project slug]

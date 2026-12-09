@@ -128,6 +128,26 @@ def _scope_label():
         return "recent graph activity", False
 
 
+def session_git_sync(cwd: str) -> None:
+    """Session start: give the session folder its project graph and, inside a
+    git repository whose remote already carries team memory
+    (refs/recall/memory), install the pre-push hook and merge teammates'
+    memory. A repository nobody opted in is left untouched. Fail-open and
+    bounded: a slow or offline remote never delays the session past the
+    timeout. RECALL_GIT_SYNC_AUTO=0 turns it off."""
+    if os.environ.get("RECALL_GIT_SYNC_AUTO", "").strip() == "0":
+        return
+    if not cwd or not os.path.isdir(cwd):
+        return
+    recall = recall_bin()
+    if not recall:
+        return
+    try:
+        subprocess.run([recall, "git", "auto"], cwd=cwd, capture_output=True, text=True, timeout=20)
+    except Exception:
+        pass
+
+
 def recent_summary() -> str:
     """Recent-activity summary from `recall diff --since 7d --summary`, or ''
     on any problem. The CLI owns DB routing. A nonzero exit (including an
@@ -1077,6 +1097,7 @@ def main() -> int:
         ctx = digest + "\n\n" + PROMPT_DIRECTIVE if digest else PROMPT_DIRECTIVE
         write_pending_dig(data, flagged)
     else:
+        session_git_sync(data.get("cwd") or os.getcwd())
         summary = recent_summary()
         if summary:
             label, _ = _scope_label()

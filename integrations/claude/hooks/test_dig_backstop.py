@@ -399,5 +399,56 @@ class DigBackstopTest(unittest.TestCase):
         self.assertIn("recall impact aabbccdd", notice)
 
 
+class SessionGitSyncTest(unittest.TestCase):
+    """SessionStart runs `recall git auto` in the session folder, fail-open."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.h = load_hook(os.path.join(self.tmp, "dig_pending"))
+        self.log = os.path.join(self.tmp, "calls.log")
+        self.fake = os.path.join(self.tmp, "recall")
+
+    def _fake(self, exit_code=0):
+        with open(self.fake, "w") as f:
+            f.write("#!/bin/sh\n")
+            f.write(f'echo "$PWD|$*" >> "{self.log}"\n')
+            f.write(f"exit {exit_code}\n")
+        os.chmod(self.fake, 0o755)
+
+    def _calls(self):
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log) as f:
+            return [line.strip() for line in f if line.strip()]
+
+    def test_runs_git_auto_in_the_session_folder(self):
+        self._fake()
+        folder = os.path.realpath(tempfile.mkdtemp())
+        with patch.object(self.h, "recall_bin", return_value=self.fake):
+            self.h.session_git_sync(folder)
+        self.assertEqual(self._calls(), [f"{folder}|git auto"])
+
+    def test_failure_never_raises(self):
+        self._fake(exit_code=3)
+        with patch.object(self.h, "recall_bin", return_value=self.fake):
+            self.h.session_git_sync(os.path.realpath(tempfile.mkdtemp()))
+        self.assertEqual(len(self._calls()), 1)
+
+    def test_missing_folder_or_binary_is_skipped(self):
+        self._fake()
+        with patch.object(self.h, "recall_bin", return_value=self.fake):
+            self.h.session_git_sync(os.path.join(self.tmp, "gone"))
+            self.h.session_git_sync("")
+        with patch.object(self.h, "recall_bin", return_value=None):
+            self.h.session_git_sync(self.tmp)
+        self.assertEqual(self._calls(), [])
+
+    def test_opt_out_env_skips(self):
+        self._fake()
+        with patch.object(self.h, "recall_bin", return_value=self.fake), patch.dict(os.environ, {"RECALL_GIT_SYNC_AUTO": "0"}):
+            self.h.session_git_sync(self.tmp)
+        self.assertEqual(self._calls(), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

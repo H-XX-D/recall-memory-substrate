@@ -58,6 +58,8 @@
 
 **Honest misses.** A vague query returns nothing instead of a confident-looking slice. Health reports, unresolved references and ambiguous handles are surfaced for inspection, and Recall does not guess which record was meant.
 
+**Memory that travels with the repo.** Run `recall git init` once in a repository and its project memory is stored in a hidden git ref, pushed with every `git push`, and merged into each teammate's graph at session start. Context written while working on a change reaches the next person who touches that code, without a shared server. Secrets and personal data stay on the machine that wrote them. [Details](docs/cli.md#team-memory-through-git).
+
 ## Install
 
 ```sh
@@ -70,8 +72,8 @@ Requires Node.js 22.13 or newer (Recall uses the built-in `node:sqlite`, which N
 
 ```sh
 cd ~/code/my-project
-recall project init                 # this project gets its own graph
 recall claude sync --apply          # or: recall codex sync --apply [--write-gate]
+recall git init                     # optional: share this repo's memory with your team
 ```
 
 Claude sync installs five hook events (session start, prompt, prompt expansion, tool result, stop) plus MCP registration. Codex sync installs the Recall skill, a `/recall` prompt, MCP registration, an AGENTS.md directive and four hook events under `$CODEX_HOME`; review and trust the hooks with `/hooks` afterward. Sync previews by default and backs up every file it changes.

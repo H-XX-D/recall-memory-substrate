@@ -2,7 +2,8 @@
 // v5 MCP stdio server entry: JSON-RPC 2.0 over newline-delimited stdin/stdout.
 // Thin glue over handleMcpRequest. DB resolution mirrors the CLI bin: --db,
 // then --project via the registry, then RECALL_DB, then the deepest registered
-// project for process.cwd(), then the RECALL_HOME-derived home local. The
+// project for process.cwd() (registering the session folder when none covers
+// it), then the RECALL_HOME-derived home local. The
 // parent directory is created before opening so a cold start on a machine with
 // no store directory works. Per-call graph selectors route through the registry;
 // the startup route remains the default and the explicit union is read-only.
@@ -13,7 +14,7 @@ import { dirname } from "node:path";
 import { handleMcpRequest, type JsonRpcRequest } from "./mcp-server.js";
 import { SqliteStore } from "./store.js";
 import { McpGraphRouter } from "./mcp-routing.js";
-import { registryDbPath, resolveDbForSlug, whereProject } from "./routing.js";
+import { ensureProjectForCwd, registryDbPath, resolveDbForSlug } from "./routing.js";
 
 interface McpRoute {
   dbPath: string;
@@ -48,7 +49,10 @@ function resolveRoute(
     }
     return { dbPath: resolved, project };
   }
-  const routed = whereProject(workingDirectory, environment, registryDbPath(environment));
+  // The session folder becomes its own project graph unless a registered
+  // ancestor already covers it or it is excluded (home, volume roots, temp
+  // roots). RECALL_AUTO_PROJECT=0 keeps plain cwd routing.
+  const routed = ensureProjectForCwd(workingDirectory, environment, registryDbPath(environment));
   return { dbPath: routed.dbPath, project: routed.project?.slug };
 }
 

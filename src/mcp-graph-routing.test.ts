@@ -20,7 +20,9 @@ function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "recall-graph-routing-"));
   const home = join(dir, "recall");
   const registry = join(home, "db", "registry.sqlite3");
-  const env: NodeJS.ProcessEnv = { ...process.env, RECALL_HOME: home };
+  // These cases test explicit graph selection from a home start, so the
+  // session-folder auto-project (covered in auto-project.test.ts) is off.
+  const env: NodeJS.ProcessEnv = { ...process.env, RECALL_HOME: home, RECALL_AUTO_PROJECT: "0" };
   for (const k of ["RECALL_DB", "RECALL_INTEGRITY_GATE", "RECALL_EMBEDDING_URL", "RECALL_EMBEDDING_API_KEY", "RECALL_EMBEDDING_MODEL"]) delete env[k];
   const paths: Record<string, string> = { home: join(home, "db", "home.sqlite3") };
   for (const graph of ["alpha", "beta"]) paths[graph] = registerProject({ slug: graph, root: join(dir, graph) }, undefined, registry).dbPath;
