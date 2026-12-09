@@ -1064,7 +1064,7 @@ function runGitCommand(
 // workspace folder) does not count: the repo gets its own, deeper project.
 function gitProjectFor(top: string, env: NodeJS.ProcessEnv, now: string) {
   const registry = registryDbPath(env);
-  const existing = listProjects(registry).find(p => p.rootPath === realpathSync(top));
+  const existing = listProjects(registry).find(p => p.rootPath === realpathSync.native(top));
   if (existing) return existing;
   const excluded = autoProjectExclusion(top, env);
   if (excluded && excluded !== "auto projects disabled") {

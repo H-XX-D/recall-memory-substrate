@@ -12,7 +12,7 @@ import { runCli } from "./cli.js";
 import { autoProjectExclusion, ensureProjectForCwd, listProjects, registerProject } from "./routing.js";
 
 function fixture() {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "recall-auto-project-")));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "recall-auto-project-")));
   const recallHome = join(dir, "recall-home");
   const fakeHome = join(dir, "users", "someone");
   mkdirSync(fakeHome, { recursive: true });
@@ -95,7 +95,7 @@ test("folders that would capture unrelated work through ancestor routing stay on
       [dirname(f.fakeHome), "ancestor of home folder"],
       ["/", "filesystem root"],
       [f.mk("recall-home", "db"), "inside Recall home"],
-      [realpathSync(tmpdir()), "temp root"],
+      [realpathSync.native(tmpdir()), "temp root"],
     ];
     for (const [folder, reason] of cases) {
       assert.equal(autoProjectExclusion(folder, f.env), reason, folder);
@@ -109,7 +109,8 @@ test("folders that would capture unrelated work through ancestor routing stay on
   }
 });
 
-test("a mounted volume root is excluded, a folder on the volume is not", () => {
+// /Volumes is the macOS mount point; Windows drive roots are the filesystem-root case.
+test("a mounted volume root is excluded, a folder on the volume is not", { skip: process.platform === "win32" }, () => {
   assert.equal(autoProjectExclusion("/Volumes/Some Drive", { HOME: "/Users/x" }), "volume root");
   assert.notEqual(autoProjectExclusion("/Volumes/Some Drive/project", { HOME: "/Users/x" }), "volume root");
 });

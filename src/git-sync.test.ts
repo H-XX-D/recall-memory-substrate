@@ -131,7 +131,7 @@ function git(cwd: string, ...args: string[]): string {
 }
 
 function team() {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "recall-git-sync-")));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "recall-git-sync-")));
   const remote = join(dir, "remote.git");
   git(dir, "init", "-q", "--bare", "-b", "main", remote);
   const seed = join(dir, "seed");
@@ -197,7 +197,7 @@ test("git init registers the repo root and installs the pre-push hook", () => {
     assert.equal(sub, 0);
     const where = ana.run(["where"]).json;
     assert.equal(where.scope, "project");
-    assert.equal(realpathSync(where.project?.rootPath ?? where.root ?? ana.path), ana.path);
+    assert.equal(realpathSync.native(where.project?.rootPath ?? where.root ?? ana.path), ana.path);
     const hook = readFileSync(join(ana.path, ".git", "hooks", "pre-push"), "utf8");
     assert.match(hook, /recall git push/);
   } finally {

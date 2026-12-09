@@ -453,7 +453,9 @@ function rowToRecord(row: ProjectRow): ProjectRecord {
 function canonicalPath(path: string): string {
   const resolved = resolve(path);
   try {
-    return realpathSync(resolved);
+    // .native expands Windows 8.3 short names (RUNNER~1), so a root recorded
+    // from git's long-form path matches a cwd reached through a short one.
+    return realpathSync.native(resolved);
   } catch {
     return resolved;
   }
