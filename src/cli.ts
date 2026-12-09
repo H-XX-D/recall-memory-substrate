@@ -1,7 +1,7 @@
 #!/usr/bin/env -S node --disable-warning=ExperimentalWarning
 // R8 CLI surface over the implemented v5 core. Server, TUI, import adapters,
 // and installer sync commands stay deferred; this is the npm/bin entry point.
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { platform } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,6 +30,8 @@ import { runAndRecordEval, runEvalAndDerive, type RecallEvalSuite } from "./eval
 import { addHyperedge, type HyperedgeInput } from "./hyperedges.js";
 import { traceImpact } from "./impact.js";
 import { importGlobalToLocal } from "./local-import.js";
+import { consolidateProjects } from "./consolidate.js";
+import { compileProjectFirst, importHomeIntoProject } from "./home-fallback.js";
 import { cellExpansionView, inspectCell, resolveCell } from "./cell-context.js";
 import { compileContext, formatContextPacket } from "./compile.js";
 import { buildWriteGuidance } from "./guidance.js";
@@ -42,6 +44,7 @@ import { maintainAll, maintainStore } from "./maintain.js";
 import { serializeGraph, parseNetlist, loadNetlist, type LoadMode } from "./netlist.js";
 import {
   homeDbPath,
+  recallHomeDir,
   listProjects,
   localGraphPaths,
   pruneProjects,
@@ -51,6 +54,9 @@ import {
   resolveDbForSlug,
   whereProject,
   ensureProjectForCwd,
+  findProjectForCwd,
+  gitWorktreeInfo,
+  projectRouteDir,
   autoProjectExclusion,
 } from "./routing.js";
 import { exportFiles, gitPull, gitPush, hasRemote, hookInstalled, installPrePushHook, localMemoryTip, repoTopLevel } from "./git-sync.js";
@@ -102,6 +108,8 @@ interface ParsedArgs {
   reindex: boolean;
   missingOnly: boolean;
   noHyperedges: boolean;
+  includeNested?: boolean;
+  noHomeFallback?: boolean;
   words: number;
   limit: number;
   noHealth: boolean;
@@ -150,6 +158,34 @@ export function runCli(argv: string[], options: RunCliOptions = {}): number {
 
     if (command === "project" && (!subcommand || subcommand === "list")) {
       outJson(out, { projects: listProjects(registryDbPath(env)) });
+      return 0;
+    }
+    if (command === "project" && subcommand === "consolidate") {
+      outJson(out, consolidateProjects({
+        registryDb: registryDbPath(env),
+        archiveDir: join(recallHomeDir(env), "archive"),
+        apply: args.apply,
+        includeNested: args.includeNested,
+        now: options.now,
+      }));
+      return 0;
+    }
+    if (command === "project" && subcommand === "import-home") {
+      const slug = args.command[2] ?? args.project;
+      if (!slug) throw new Error("project import-home requires a project slug");
+      const dbPath = resolveDbForSlug(slug, registryDbPath(env));
+      if (!dbPath) throw new Error(`unknown project: ${slug}`);
+      const home = new SqliteStore(homeDbPath(env));
+      try {
+        const local = openWriteStore(dbPath);
+        try {
+          outJson(out, importHomeIntoProject(home, local, slug, { apply: args.apply, now: options.now }));
+        } finally {
+          local.close();
+        }
+      } finally {
+        home.close();
+      }
       return 0;
     }
     if (command === "project" && subcommand === "prune") {
@@ -354,13 +390,27 @@ export function runCli(argv: string[], options: RunCliOptions = {}): number {
     if (command === "compile") {
       const objective = queryFrom(args, 1, "compile requires a task");
       return withReadStore(args, route, env, (store) => {
-        out(`${formatContextPacket(compileContext(store, objective, {
+        const compileOpts = {
           budgetWords: args.words,
           limit: args.limit,
           includeHealth: !args.noHealth,
           inlineReferenceValues: args.inlineRefs,
           includeReferenceParameters: args.refParams,
-        }))}\n`);
+        };
+        // Project first: home is read only when the project graph has nothing relevant.
+        const homePath = homeDbPath(env);
+        const useHome = route.scope === "project" && route.slug && !args.db && !args.noHomeFallback
+          && env.RECALL_HOME_FALLBACK?.trim() !== "0" && resolve(homePath) !== resolve(route.dbPath) && existsSync(homePath);
+        if (!useHome) {
+          out(`${formatContextPacket(compileContext(store, objective, compileOpts))}\n`);
+          return 0;
+        }
+        const home = new SqliteStore(homePath);
+        try {
+          out(`${formatContextPacket(compileProjectFirst(store, objective, { ...compileOpts, graph: route.slug }, { home, project: route.slug! }))}\n`);
+        } finally {
+          home.close();
+        }
         return 0;
       });
     }
@@ -893,6 +943,8 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (arg === "--reindex") parsed.reindex = true;
     else if (arg === "--missing-only") parsed.missingOnly = true;
     else if (arg === "--no-hyperedges") parsed.noHyperedges = true;
+    else if (arg === "--include-nested") parsed.includeNested = true;
+    else if (arg === "--no-home-fallback") parsed.noHomeFallback = true;
     else if (arg === "--no-health") parsed.noHealth = true;
     else if (arg === "--inline-refs") parsed.inlineRefs = true;
     else if (arg === "--ref-params") parsed.refParams = true;
@@ -1011,12 +1063,17 @@ function runGitCommand(
     }
   }
   if (!top) throw new Error(`not inside a git repository: ${start}`);
-  const record = gitProjectFor(top, env, now);
+  const { record, repoRoot } = gitProjectFor(start, top, env, now);
   ensureDbParent(record.dbPath);
   const store = new SqliteStore(record.dbPath);
   try {
     const opts = { repo: top, remote, project: record.slug, now };
-    const base = { root: record.rootPath, slug: record.slug, dbPath: record.dbPath, remote };
+    const base = {
+      root: record.rootPath, slug: record.slug, dbPath: record.dbPath, remote,
+      ...(record.rootPath !== repoRoot
+        ? { note: `graph root ${record.rootPath} is a registered folder above repository ${repoRoot}; team sync shares that graph's shareable cells` }
+        : {}),
+    };
     if (sub === "init") {
       const hook = installPrePushHook(top);
       const pull = hasRemote(top, remote) ? gitPull(store, opts) : null;
@@ -1059,18 +1116,21 @@ function runGitCommand(
   }
 }
 
-// The repository top level must be its own project so every clone and every
-// subfolder of it share one graph. A registered ancestor (say, a parent
-// workspace folder) does not count: the repo gets its own, deeper project.
-function gitProjectFor(top: string, env: NodeJS.ProcessEnv, now: string) {
+// Every session on a repository shares one graph. A registered folder that
+// covers the repository (its main tree, or any folder above it) is that graph;
+// a linked worktree is looked up at its main tree, so worktree sessions never
+// get graphs of their own. Only when nothing covers it is the main working
+// tree registered.
+function gitProjectFor(start: string, top: string, env: NodeJS.ProcessEnv, now: string) {
   const registry = registryDbPath(env);
-  const existing = listProjects(registry).find(p => p.rootPath === realpathSync.native(top));
-  if (existing) return existing;
-  const excluded = autoProjectExclusion(top, env);
+  const repoRoot = gitWorktreeInfo(top)?.mainRoot ?? realpathSync.native(top);
+  const existing = findProjectForCwd(projectRouteDir(start), listProjects(registry));
+  if (existing) return { record: existing, repoRoot };
+  const excluded = autoProjectExclusion(repoRoot, env);
   if (excluded && excluded !== "auto projects disabled") {
-    throw new Error(`refusing to make ${top} a project graph: ${excluded}`);
+    throw new Error(`refusing to make ${repoRoot} a project graph: ${excluded}`);
   }
-  return registerProject({ root: top }, now, registry);
+  return { record: registerProject({ root: repoRoot }, now, registry), repoRoot };
 }
 
 function ensureDbParent(dbPath: string): void {

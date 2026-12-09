@@ -13,7 +13,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, parse, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
 export interface ProjectRecord {
   slug: string;
@@ -89,7 +89,9 @@ export function registerProject(
   nowIso = new Date().toISOString(),
   registryDb = registryDbPath(),
 ): ProjectRecord {
-  const rootPath = canonicalPath(input.root);
+  // A linked worktree is never a project of its own: its root maps to the
+  // same place in the main working tree.
+  const rootPath = canonicalPath(projectRouteDir(input.root));
   mkdirSync(dirname(registryDb), { recursive: true });
   migrateLegacyRegistry(registryDb);
   const db = new DatabaseSync(registryDb);
@@ -179,7 +181,7 @@ export function whereProject(
     return { scope: "explicit", dbPath: explicit, reason: "RECALL_DB env override" };
   }
 
-  const project = findProjectForCwd(cwd, listProjects(registryDb));
+  const project = findProjectForCwd(projectRouteDir(cwd), listProjects(registryDb));
   if (project) {
     return {
       scope: "project",
@@ -237,8 +239,9 @@ export function gitTopLevel(dir: string): string | null {
 /**
  * Route a session folder, registering it as a project when nothing covers it.
  * Precedence: RECALL_DB, then the deepest registered ancestor, then a new
- * registration (the git top level when the folder is inside a repository,
- * else the folder itself), then home when the candidate is excluded.
+ * registration (the main working tree's top level when the folder is inside
+ * a repository, so a linked worktree joins its repository's project, else the
+ * folder itself), then home when the candidate is excluded.
  */
 export function ensureProjectForCwd(
   cwd: string,
@@ -249,11 +252,88 @@ export function ensureProjectForCwd(
 ): EnsuredRoute {
   const existing = whereProject(cwd, env, registryDb, homeDb);
   if (existing.scope !== "home") return { ...existing, autoRegistered: false };
-  const candidate = (existsSync(cwd) && gitTopLevel(cwd)) || cwd;
+  const candidate = projectCandidateRoot(cwd);
   const excluded = autoProjectExclusion(candidate, env);
   if (excluded) return { ...existing, reason: `${existing.reason}; not auto-registered: ${excluded}`, autoRegistered: false };
   const project = registerProject({ root: candidate }, nowIso, registryDb);
   return { scope: "project", dbPath: project.dbPath, reason: `auto-registered ${project.rootPath}`, project, autoRegistered: true };
+}
+
+export interface GitWorktreeInfo {
+  /** Top of the working tree that contains the folder (a linked worktree's own folder). */
+  top: string;
+  /** Top of the main working tree (a bare repository's own folder); null if git cannot list it. */
+  mainRoot: string | null;
+  /** True when the folder sits in a linked worktree (git worktree add), not the main tree. */
+  linked: boolean;
+}
+
+/**
+ * Where a folder sits in git: its working tree's top, the main working tree's
+ * top, and whether it is a linked worktree. A folder is a linked worktree only
+ * when its git dir differs from the common dir; submodules and plain clones
+ * are their own main tree. Null outside a repository.
+ */
+export function gitWorktreeInfo(dir: string): GitWorktreeInfo | null {
+  try {
+    const r = spawnSync("git", ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"], {
+      cwd: dir, encoding: "utf8", timeout: 5000,
+    });
+    if (r.status !== 0) return null;
+    const [topRaw, gitDir, commonDir] = r.stdout.split(/\r?\n/).map(line => line.trim());
+    if (!topRaw || !gitDir || !commonDir) return null;
+    const top = canonicalPath(topRaw);
+    if (canonicalPath(gitDir) === canonicalPath(commonDir)) return { top, mainRoot: top, linked: false };
+    // The first entry of `git worktree list` is always the main working tree
+    // (for a bare repository, the bare repository folder itself).
+    const list = spawnSync("git", ["worktree", "list", "--porcelain"], { cwd: dir, encoding: "utf8", timeout: 5000 });
+    const first = list.status === 0 ? list.stdout.split(/\r?\n/).find(line => line.startsWith("worktree ")) : undefined;
+    const mainRoot = first ? canonicalPath(first.slice("worktree ".length)) : null;
+    return { top, mainRoot, linked: true };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The folder routing should look up for cwd. Inside a linked worktree that is
+ * the same relative place in the main working tree, so every session on a
+ * repository shares the repository's project wherever its worktree lives.
+ * Elsewhere it is cwd itself. Git is consulted only when a `.git` file (the
+ * marker of a linked worktree or submodule) is the nearest git entry above
+ * cwd, so ordinary folders pay one stat per ancestor and no subprocess.
+ */
+export function projectRouteDir(cwd: string): string {
+  const dir = canonicalPath(cwd);
+  if (!nearestGitEntryIsFile(dir)) return dir;
+  const info = gitWorktreeInfo(dir);
+  if (!info?.linked || !info.mainRoot) return dir;
+  const rel = relative(info.top, dir);
+  if (rel.startsWith("..") || isAbsolute(rel)) return dir;
+  return rel ? join(info.mainRoot, rel) : info.mainRoot;
+}
+
+/** The root a new registration for cwd should use: the main tree's top inside git, else cwd. */
+function projectCandidateRoot(cwd: string): string {
+  if (!existsSync(cwd)) return cwd;
+  const info = gitWorktreeInfo(cwd);
+  if (!info) return cwd;
+  return info.mainRoot ?? info.top;
+}
+
+function nearestGitEntryIsFile(dir: string): boolean {
+  let current = dir;
+  for (;;) {
+    try {
+      const entry = statSync(join(current, ".git"));
+      return entry.isFile();
+    } catch {
+      // no .git here; keep walking
+    }
+    const parent = dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
 }
 
 function isWithin(path: string, ancestor: string): boolean {

@@ -35,8 +35,11 @@ specific database file instead of the default per-project location).
 **Automatic projects.** A session no longer needs `project init`. When the MCP
 server or the SessionStart hook starts in a folder that no registered project
 covers, that folder is registered; inside a git repository the repository's
-top level is registered instead, so every subfolder and every clone share one
-graph. Folders that would capture unrelated work through ancestor routing are
+main working tree is registered instead, so every subfolder and every clone
+share one graph. A linked worktree (`git worktree add`, as parallel agent
+sessions use) is never a project of its own: it routes to the same place in
+its main working tree, wherever the worktree folder lives, so every session on
+a repository shares the repository's graph. Folders that would capture unrelated work through ancestor routing are
 never registered: the filesystem root, a volume root such as
 `/Volumes/Drive`, a temp root, your home folder and its ancestors, and
 anything inside `RECALL_HOME`. Ordinary CLI commands never register a folder.
@@ -44,6 +47,32 @@ Set `RECALL_AUTO_PROJECT=0` to turn this off.
 
 **`recall project ensure`** applies the same rule on demand to the current
 directory (or `--root path`) and prints the route with `autoRegistered`.
+
+**`recall project consolidate`** folds graphs that should not be separate into
+the project that covers them. It is a dry run unless `--apply` is given. By
+default it folds linked worktrees that were registered as projects of their
+own; with `--include-nested` it also folds a folder registered inside another
+registered project (these are listed under `held` otherwise, since a nested
+project can be deliberate). Cells keep their ids, provenance and edges; a key
+the parent already holds is left alone; per-graph memory-health and eval-run
+snapshots are not carried over. The child registration is removed and its
+database (with its WAL files) is moved to `RECALL_HOME/archive/`, never
+deleted. Before the first change the registry and each receiving database are
+snapshotted into `RECALL_HOME/archive/<time>-backup/`, and a JSON manifest of
+the run is written beside them. A session still holding a folded database open
+keeps writing to the archived file until it restarts.
+
+```sh
+recall project consolidate                  # show the plan
+recall project consolidate --apply          # fold worktree graphs
+recall project consolidate --apply --include-nested
+```
+
+**`recall project import-home <slug>`** copies the home graph's cells whose
+`project` tag names this project (matched by slug, so `MyGame` and
+`mygame` both match) into the project's graph, through the same admission
+path as `recall import local`. Dry run unless `--apply`; re-running is
+idempotent.
 
 **`recall project list`** prints every registered project as JSON: slug, root
 path, database path, description, and creation time.

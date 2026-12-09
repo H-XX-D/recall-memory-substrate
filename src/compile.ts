@@ -217,6 +217,16 @@ function contextHits(store: Store, terms: string[], limit: number, anchors: stri
   return store.search(query, options);
 }
 
+// The cells a compile selected from lexical retrieval (before the graph
+// walk), kept beside the packet rather than in it so the packet's shape and
+// rendering do not change. compileProjectFirst reads it to decide whether the
+// routed graph answered.
+const selectedKeys = new WeakMap<ContextPacket, string[]>();
+
+export function selectedKeysOf(packet: ContextPacket): string[] {
+  return selectedKeys.get(packet) ?? [];
+}
+
 export function compileContext(
   store: Store,
   objective: string,
@@ -281,6 +291,7 @@ export function compileContext(
     wordCount: 0,
   };
 
+  selectedKeys.set(packet, fusedHits.map((hit) => hit.cell.key));
   const programCoverage = discoverProgramCoverage(store, [...fusedHits.map(h => h.cell), ...walked.map(s => s.cell)]);
   const seenChallenges = new Set<string>();
   for (const hit of fusedHits) {

@@ -308,6 +308,14 @@ export class SqliteStore implements Store {
     return rows.map((r) => this.hydrate(r));
   }
 
+  // SqliteStore only: the distinct scope.project values of active cells, so a
+  // caller can match project tags loosely (case, spacing) and then fetch each
+  // matching value through activeWhere's indexed exact match.
+  distinctProjects(): string[] {
+    const rows = this.db.prepare(`SELECT DISTINCT project FROM cells WHERE status = 'active' AND project IS NOT NULL`).all() as Array<{ project: string }>;
+    return rows.map((r) => r.project);
+  }
+
   // SqliteStore only (NOT on the Store interface, NOT FederatedReadStore):
   // pages.ts feature-detects with "activeByProject" in store to seed the cell
   // pool for a project-filtered page instead of filtering store.active()

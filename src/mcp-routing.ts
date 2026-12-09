@@ -3,7 +3,7 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { FederatedReadStore } from "./federated-store.js";
-import { findProjectForCwd, localGraphPaths, listProjects, registryDbPath } from "./routing.js";
+import { findProjectForCwd, localGraphPaths, listProjects, projectRouteDir, registryDbPath } from "./routing.js";
 import { SqliteStore } from "./store.js";
 import { scopeStore } from "./scoped-store.js";
 import type { McpGraphRoute, McpRequestContext, McpRoutingInfo } from "./mcp-server.js";
@@ -78,7 +78,7 @@ export class McpGraphRouter {
     if (typeof offset !== "number" || !Number.isInteger(offset) || offset < 0) throw new Error("offset must be a non-negative integer");
     const catalog = this.catalog();
     const project = typeof query.cwd === "string"
-      ? findProjectForCwd(query.cwd, listProjects(registryDbPath(this.environment))) : undefined;
+      ? findProjectForCwd(projectRouteDir(query.cwd), listProjects(registryDbPath(this.environment))) : undefined;
     const recommended = typeof query.cwd === "string"
       ? catalog.find(entry => project ? resolve(entry.databasePath) === resolve(project.dbPath) : entry.graph === "home") : undefined;
     const needle = String(query.query ?? "").normalize("NFKC").toLowerCase();

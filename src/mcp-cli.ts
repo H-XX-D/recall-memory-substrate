@@ -51,7 +51,8 @@ function resolveRoute(
   }
   // The session folder becomes its own project graph unless a registered
   // ancestor already covers it or it is excluded (home, volume roots, temp
-  // roots). RECALL_AUTO_PROJECT=0 keeps plain cwd routing.
+  // roots). A git linked worktree is looked up at its main working tree, so it
+  // joins the repository's project. RECALL_AUTO_PROJECT=0 keeps plain cwd routing.
   const routed = ensureProjectForCwd(workingDirectory, environment, registryDbPath(environment));
   return { dbPath: routed.dbPath, project: routed.project?.slug };
 }

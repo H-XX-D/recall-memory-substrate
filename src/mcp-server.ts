@@ -9,6 +9,7 @@
 import { analyzeMemory, memoryHealthToProposal } from "./analysis.js";
 import { summarizeMemoryHealth } from "./health-summary.js";
 import { compileContext, formatContextPacket } from "./compile.js";
+import { compileProjectFirst } from "./home-fallback.js";
 import { cellExpansionView, inspectCell, resolveCell } from "./cell-context.js";
 import { actorCalibrationFactor } from "./actors.js";
 import { admit } from "./admission.js";
@@ -94,7 +95,7 @@ const WRITE_TOOL_PROPERTIES = {
 export const TOOLS = [
   { name: "recall_status", description: "Graph counts and lexical backend.", inputSchema: { type: "object", properties: {} } },
   { name: "recall_search", description: "Lexical search; returns id, kind, title, score.", inputSchema: { type: "object", properties: { query: { type: "string" }, limit: { type: "number" } }, required: ["query"] } },
-  { name: "recall_compile", description: "Compile a budgeted context packet for a task.", inputSchema: { type: "object", properties: { task: { type: "string" }, words: { type: "number" }, health: { type: "boolean" }, inlineRefs: { type: "boolean" }, refParams: { type: "boolean" } }, required: ["task"] } },
+  { name: "recall_compile", description: "Compile a budgeted context packet for a task. On a project graph, home cells are added (labelled [graph:home]) only when the project graph has nothing relevant; homeFallback:false turns that off.", inputSchema: { type: "object", properties: { task: { type: "string" }, words: { type: "number" }, health: { type: "boolean" }, inlineRefs: { type: "boolean" }, refParams: { type: "boolean" }, homeFallback: { type: "boolean" } }, required: ["task"] } },
   { name: "recall_cell", description: "Expand one cell by id, prefix, handle, or address, with provenance and paginated relationship summaries. Add #field.path to retrieve only that exact field; summary:true omits the body.", inputSchema: { type: "object", properties: { idOrAddress: { type: "string" }, summary: { type: "boolean" }, neighborLimit: { type: "integer", minimum: 1, maximum: 100 }, neighborOffset: { type: "integer", minimum: 0 } }, required: ["idOrAddress"] } },
   { name: "recall_write_template", description: "Return the complete admission-firewall authoring template. Use it before rich writes to inspect every supported WriteProposal field and constraint.", inputSchema: { type: "object", properties: {} } },
   { name: "recall_write", description: "Admit a durable write through the one admission gate. In integrity mode every authorable primitive is required (use null only when genuinely not applicable), and edges must contain at least one honest resolvable connection. Never fabricate a write or edge; use the explicit no-write turn receipt when no durable outcome exists.", inputSchema: { type: "object", properties: WRITE_TOOL_PROPERTIES, required: ["kind", "title", "body", "confidence"] } },
@@ -193,13 +194,30 @@ function callTool(
     case "recall_compile": {
       const task = String(args.task ?? args.objective ?? "");
       const words = typeof args.words === "number" ? args.words : 900;
-      return formatContextPacket(compileContext(store, task, {
+      const compileOpts = {
         scope: context.routing?.graph,
         budgetWords: words,
         includeHealth: args.health !== false,
         inlineReferenceValues: args.inlineRefs === true,
         includeReferenceParameters: args.refParams === true,
-      }));
+      };
+      // Project first: a project graph borrows from home only when it has
+      // nothing relevant, and the borrowed lines are labelled [graph:home].
+      const routing = context.routing;
+      const projectGraph = routing && routing.project && routing.graph !== "home" && routing.graph !== "*" && !routing.members
+        && context.resolveGraph && process.env.RECALL_HOME_FALLBACK?.trim() !== "0" && args.homeFallback !== false;
+      if (projectGraph) {
+        let home: Store | undefined;
+        try {
+          home = context.resolveGraph!("home").store;
+        } catch {
+          home = undefined;
+        }
+        if (home) {
+          return formatContextPacket(compileProjectFirst(store, task, { ...compileOpts, graph: routing!.graph }, { home, project: routing!.project! }));
+        }
+      }
+      return formatContextPacket(compileContext(store, task, compileOpts));
     }
     case "recall_cell": {
       const ref = String(args.idOrAddress ?? args.id ?? "");

@@ -34,7 +34,8 @@ agree with a selected local graph; matching IDs in another graph cannot resolve
 through it. Reads through the union return qualified identities.
 
 Call `recall_graphs` to discover selectors. `cwd` recommends the deepest
-registered ancestor; `query` filters graph names, project names, roots and
+registered ancestor (for a git linked worktree, of the same place in its main
+working tree); `query` filters graph names, project names, roots and
 descriptions. `limit` defaults to 30 (1–100), `offset` defaults to zero, and
 `inventory.nextOffset` supports paging. Missing databases are reported without
 being opened. Registry additions are visible to an existing connection.
@@ -202,6 +203,19 @@ primary SQLite record; secrets belong in the encrypted side store.
 Example call: `{ "query": "why did we pick sqlite", "limit": 5, "minScore": 0.2 }`
 
 ### recall_compile
+
+On a project graph, compile is project first. The packet comes from the
+project graph alone whenever it selects any relevant cell (per-graph
+memory-health and eval-run snapshots do not count). Only when it selects none
+does it borrow from the home graph: first the home cells whose `project` tag
+names this project, filtered before any retrieval limit, and only if those
+have nothing either, the whole home graph. Borrowed lines are labelled
+`[graph:home]` and carry `home:<key>` ids (expand them against graph `home`),
+and `compiler_state` reports `home_fallback=not_needed`, `project_tagged`,
+`whole_home` or `none_found`. Pass `homeFallback: false`, or set
+`RECALL_HOME_FALLBACK=0`, to keep the packet to the project graph. CLI
+`recall compile` behaves the same on a project route; `--no-home-fallback`
+turns it off.
 
 Compiles a budgeted context packet for a task: a ranked, ID-first summary of
 relevant memory, active beliefs, conflicts, dependencies, risks, tasks, cell
