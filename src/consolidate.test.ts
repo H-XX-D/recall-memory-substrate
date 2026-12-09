@@ -7,6 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildCell } from "./build.js";
@@ -49,8 +50,13 @@ function fixture() {
   const registerRaw = (slug: string, root: string): ProjectRecord => {
     mkdirSync(join(recallHome, "db"), { recursive: true });
     const dbPath = join(recallHome, "db", `${slug}.sqlite3`);
-    const r = spawnSync("sqlite3", [registry, `CREATE TABLE IF NOT EXISTS projects (root_path TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, db_path TEXT NOT NULL UNIQUE, description TEXT, created_at TEXT NOT NULL); INSERT INTO projects VALUES('${root}','${slug}','${dbPath}',NULL,'${NOW}');`], { encoding: "utf8" });
-    assert.equal(r.status, 0, r.stderr);
+    const db = new DatabaseSync(registry);
+    try {
+      db.exec("CREATE TABLE IF NOT EXISTS projects (root_path TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, db_path TEXT NOT NULL UNIQUE, description TEXT, created_at TEXT NOT NULL)");
+      db.prepare("INSERT INTO projects VALUES(?,?,?,NULL,?)").run(root, slug, dbPath, NOW);
+    } finally {
+      db.close();
+    }
     return listProjects(registry).find(p => p.slug === slug)!;
   };
   const seed = (dbPath: string, cells: Cell[]) => {
@@ -75,11 +81,7 @@ function fixture() {
 const cell = (key: string, title: string, extra: Partial<Parameters<typeof buildCell>[0]> = {}) =>
   buildCell({ kind: "obs", title, body: `${title} body`, confidence: 0.7, ...extra }, { key, now: NOW });
 
-function hasSqlite3(): boolean {
-  return spawnSync("sqlite3", ["-version"], { encoding: "utf8" }).status === 0;
-}
-
-test("dry run lists worktree graphs under their repo project and changes nothing", { skip: !hasSqlite3() }, () => {
+test("dry run lists worktree graphs under their repo project and changes nothing", () => {
   const f = fixture();
   try {
     const parent = registerProject({ slug: "game", root: f.repo }, NOW, f.registry);
@@ -108,7 +110,7 @@ test("dry run lists worktree graphs under their repo project and changes nothing
   }
 });
 
-test("apply merges cells and edges with their ids, skips duplicates, unregisters and archives the child", { skip: !hasSqlite3() }, () => {
+test("apply merges cells and edges with their ids, skips duplicates, unregisters and archives the child", () => {
   const f = fixture();
   try {
     const parent = registerProject({ slug: "game", root: f.repo }, NOW, f.registry);
@@ -147,7 +149,7 @@ test("apply merges cells and edges with their ids, skips duplicates, unregisters
   }
 });
 
-test("a folder registered inside another project is held unless nested folds are asked for", { skip: !hasSqlite3() }, () => {
+test("a folder registered inside another project is held unless nested folds are asked for", () => {
   const f = fixture();
   try {
     const outer = registerProject({ slug: "mission", root: join(f.dir, "mission") }, NOW, f.registry);
@@ -169,7 +171,7 @@ test("a folder registered inside another project is held unless nested folds are
   }
 });
 
-test("recall project consolidate is a dry run unless --apply is given", { skip: !hasSqlite3() }, () => {
+test("recall project consolidate is a dry run unless --apply is given", () => {
   const f = fixture();
   try {
     registerProject({ slug: "game", root: f.repo }, NOW, f.registry);
@@ -193,7 +195,7 @@ test("recall project consolidate is a dry run unless --apply is given", { skip: 
   }
 });
 
-test("semantic vectors and hyperedges travel with folded cells; chained folds land in the top project", { skip: !hasSqlite3() }, () => {
+test("semantic vectors and hyperedges travel with folded cells; chained folds land in the top project", () => {
   const f = fixture();
   try {
     const parent = registerProject({ slug: "game", root: f.repo }, NOW, f.registry);
@@ -220,6 +222,21 @@ test("semantic vectors and hyperedges travel with folded cells; chained folds la
       merged.close();
     }
     assert.deepEqual(listProjects(f.registry).map(p => p.slug), ["game"]);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a dry run never creates a missing parent database", () => {
+  const f = fixture();
+  try {
+    const parent = registerProject({ slug: "game", root: f.repo }, NOW, f.registry);
+    const wt = f.worktree(join(f.repo, ".claude", "worktrees", "probe"));
+    const child = f.registerRaw("probe", wt);
+    f.seed(child.dbPath, [cell("c1", "probe fact")]);
+    const report = consolidateProjects({ registryDb: f.registry, archiveDir: f.archive, now: NOW });
+    assert.equal(report.folds[0]!.cells.merge, 1);
+    assert.equal(existsSync(parent.dbPath), false);
   } finally {
     f.cleanup();
   }

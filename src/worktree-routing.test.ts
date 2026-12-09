@@ -248,3 +248,25 @@ test("recall git auto in a worktree subfolder uses the matching subfolder projec
     f.cleanup();
   }
 });
+
+test("team sync never publishes a graph rooted above the repository", () => {
+  const f = fixture();
+  try {
+    registerProject({ slug: "work", root: join(f.dir, "work") }, NOW, f.registry);
+    const remote = join(f.dir, "remote.git");
+    git(f.dir, "init", "-q", "--bare", "-b", "main", remote);
+    git(f.repo, "remote", "add", "origin", remote);
+    const push = f.cli(["git", "push"], f.repo);
+    assert.notEqual(push.code, 0);
+    const init = f.cli(["git", "init"], f.repo);
+    assert.notEqual(init.code, 0);
+    const auto = f.cli(["git", "auto"], f.repo);
+    assert.equal(auto.code, 0);
+    assert.equal(auto.json.joined, false);
+    assert.match(auto.json.reason, /above the repository/);
+    const refs = spawnSync("git", ["ls-remote", remote, "refs/recall/*"], { encoding: "utf8" });
+    assert.equal(refs.stdout.trim(), "");
+  } finally {
+    f.cleanup();
+  }
+});

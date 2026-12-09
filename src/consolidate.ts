@@ -176,7 +176,9 @@ function merge(childPath: string, parentPath: string | null, apply: boolean): Me
   const child = new SqliteStore(childPath);
   let parent: SqliteStore | null = null;
   try {
-    if (parentPath) {
+    // A dry run only reads: a parent database that does not exist yet stays
+    // absent, and every child cell counts as a merge.
+    if (parentPath && (apply || existsSync(parentPath))) {
       mkdirSync(dirname(parentPath), { recursive: true });
       parent = new SqliteStore(parentPath);
     }

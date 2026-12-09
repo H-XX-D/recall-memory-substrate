@@ -463,7 +463,7 @@ export function runCli(argv: string[], options: RunCliOptions = {}): number {
     if (command === "cell" && (!subcommand || subcommand === "show")) {
       const target = args.command[subcommand === "show" ? 2 : 1];
       if (!target) throw new Error("cell show requires a key or handle");
-      return withReadStore(args, route, env, (store) => {
+      return withReadStore(args, qualifiedRoute([target], args, route, env), env, (store) => {
         // Deliberately does NOT bump salience: `cell show` is developer
         // inspection and must stay a pure read (it runs between archive
         // export and re-import, where a mutation would break round-trip
@@ -479,7 +479,7 @@ export function runCli(argv: string[], options: RunCliOptions = {}): number {
     if (command === "impact") {
       const targets = args.command.slice(1);
       if (targets.length === 0) throw new Error("impact requires at least one key or handle");
-      return withReadStore(args, route, env, (store) => {
+      return withReadStore(args, qualifiedRoute(targets, args, route, env), env, (store) => {
         const reports = targets.map((target) => traceImpact(store, target, {
           maxDepth: args.depth,
           limit: args.limitExplicit,
@@ -995,6 +995,27 @@ function resolveRoute(args: ParsedArgs, cwd: string, env: NodeJS.ProcessEnv): Ro
   };
 }
 
+// A project compile can borrow home lines whose ids are qualified as
+// home:<key>. Expanding one from the project folder must read the graph the
+// id names, not fail against the project graph, so a read whose every target
+// names one other local graph is routed there. Explicit --db/--project win.
+function qualifiedRoute(targets: string[], args: ParsedArgs, route: Route, env: NodeJS.ProcessEnv): Route {
+  if (args.db || args.project || route.scope !== "project") return route;
+  const graphs = localGraphPaths(env, registryDbPath(env));
+  const current = graphs.find(entry => resolve(entry.path) === resolve(route.dbPath))?.graph;
+  const named = new Set(targets.map((target) => {
+    const parts = target.split(":");
+    // kind:graph:key (as packet rows print it) or graph:key
+    const candidates = parts.length >= 3 ? [parts[0], parts[1]] : parts.length === 2 ? [parts[0]] : [];
+    return candidates.find(token => graphs.some(entry => entry.graph === token));
+  }));
+  if (named.size !== 1) return route;
+  const graph = [...named][0];
+  if (!graph || graph === current) return route;
+  const target = graphs.find(entry => entry.graph === graph)!;
+  return { scope: "explicit", dbPath: target.path, reason: `qualified id names graph ${graph}`, slug: graph === "home" ? undefined : graph };
+}
+
 function withReadStore<T>(
   args: ParsedArgs,
   route: Route,
@@ -1071,9 +1092,20 @@ function runGitCommand(
     const base = {
       root: record.rootPath, slug: record.slug, dbPath: record.dbPath, remote,
       ...(record.rootPath !== repoRoot
-        ? { note: `graph root ${record.rootPath} is a registered folder above repository ${repoRoot}; team sync shares that graph's shareable cells` }
+        ? { note: `graph root ${record.rootPath} is a registered folder above repository ${repoRoot}; team sync is off for this repository` }
         : {}),
     };
+    // A graph rooted above the repository holds memory from outside it, so it
+    // is never published to the repository's remote or merged with it.
+    if (record.rootPath !== repoRoot) {
+      if (sub === "auto") {
+        outJson(out, { ...base, repo: true, joined: false, reason: "graph root is above the repository; team sync is off" });
+        return 0;
+      }
+      if (sub === "init" || sub === "push" || sub === "pull") {
+        throw new Error(`refusing git ${sub}: graph ${record.slug} is rooted at ${record.rootPath}, above the repository ${repoRoot}; team sync only runs for a graph rooted at the repository's main working tree`);
+      }
+    }
     if (sub === "init") {
       const hook = installPrePushHook(top);
       const pull = hasRemote(top, remote) ? gitPull(store, opts) : null;

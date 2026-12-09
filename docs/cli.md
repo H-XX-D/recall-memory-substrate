@@ -39,7 +39,7 @@ main working tree is registered instead, so every subfolder and every clone
 share one graph. A linked worktree (`git worktree add`, as parallel agent
 sessions use) is never a project of its own: it routes to the same place in
 its main working tree, wherever the worktree folder lives, so every session on
-a repository shares the repository's graph. Folders that would capture unrelated work through ancestor routing are
+a repository shares the repository's graph (this needs git 2.31 or later). Folders that would capture unrelated work through ancestor routing are
 never registered: the filesystem root, a volume root such as
 `/Volumes/Drive`, a temp root, your home folder and its ancestors, and
 anything inside `RECALL_HOME`. Ordinary CLI commands never register a folder.
@@ -73,6 +73,14 @@ recall project consolidate --apply --include-nested
 `mygame` both match) into the project's graph, through the same admission
 path as `recall import local`. Dry run unless `--apply`; re-running is
 idempotent.
+
+**Project-first compile.** On a project route `recall compile` reads only the
+project graph when it has any relevant cell; otherwise it borrows home cells
+tagged with the project, then the whole home graph, labelling those lines
+`[graph:home]` (see `recall_compile` in docs/mcp.md). `--no-home-fallback` or
+`RECALL_HOME_FALLBACK=0` turns this off. A borrowed id such as `home:<key>`
+expands from the project folder: `recall cell show` and `recall impact` read
+the graph a qualified id names.
 
 **`recall project list`** prints every registered project as JSON: slug, root
 path, database path, description, and creation time.
@@ -133,6 +141,11 @@ A fresh clone of a repository whose remote already carries
 memory is merged. Set `RECALL_GIT_SYNC_AUTO=0` to skip the session-start sync.
 An existing pre-push hook that Recall did not write is left alone; `recall git
 init` reports `foreign-hook`, and you can call `recall git push` from it.
+
+**Only a repository's own graph is synced.** When the graph a repository
+routes to is rooted at a registered folder above it, `recall git init`,
+`push` and `pull` refuse and `recall git auto` reports `joined: false`, so
+memory from outside the repository is never published to its remote.
 
 Hyperedges, DAG overlays, semantic vectors and run ledgers are not synced;
 run `recall reindex --missing-only` to embed newly pulled cells.

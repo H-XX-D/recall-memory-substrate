@@ -206,3 +206,20 @@ test("recall project import-home copies home cells tagged with the project, dry 
     f.cleanup();
   }
 });
+
+test("a home:<key> id from a fallback packet expands from the project folder with cell show and impact", () => {
+  const f = fixture();
+  try {
+    const packet = f.cli(["compile", "kraken boss arena"]).stdout;
+    const id = /\[obs:(home:[0-9a-f-]{36})\]/.exec(packet)?.[1];
+    assert.ok(id, packet);
+    const shown = f.cli(["cell", "show", id!]);
+    assert.equal(shown.code, 0);
+    assert.equal(JSON.parse(shown.stdout).cell.title, "Kraken boss arena needs a second exit");
+    const impact = f.cli(["impact", id!]);
+    assert.equal(impact.code, 0);
+    assert.equal(JSON.parse(f.cli(["where"]).stdout).slug, "game");
+  } finally {
+    f.cleanup();
+  }
+});

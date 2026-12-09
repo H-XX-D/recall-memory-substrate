@@ -123,7 +123,7 @@ function mergePackets(primary: ContextPacket, secondary: ContextPacket, graph: s
     compilerState: [
       ...primary.compilerState,
       ...state,
-      `home_lines=labelled [graph:home]; expand their home:<key> ids against graph home`,
+      `home_lines=labelled [graph:home]; expand home:<key> ids with recall cell show home:<key> (CLI) or graph "home" (MCP)`,
       ...secondary.compilerState.map((line) => `home: ${line}`),
     ],
     expansionHandles: [...primary.expansionHandles, ...secondary.expansionHandles],
