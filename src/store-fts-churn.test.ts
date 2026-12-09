@@ -33,11 +33,17 @@ function cell(i: number, title: string, body: string, topics: string[] = []): Ce
 
 const rescore = (c: Cell, effective: number): Cell => ({ ...c, scores: { ...c.scores, effective, currency: effective } });
 
-test("re-scoring cells without changing their text does not grow the full-text index", () => {
+test("re-scoring cells without changing their text does not grow the full-text index", (t) => {
   const tmp = mkdtempSync(join(tmpdir(), "recall-fts-"));
   const path = join(tmp, "store.sqlite3");
   const store = new SqliteStore(path);
   try {
+    // Early Node 22 builds ship SQLite without FTS5; the LIKE fallback has no
+    // full-text index to grow, so this size check only applies to fts5.
+    if (store.lexicalBackend() !== "fts5-bm25") {
+      t.skip("SQLite has no FTS5 here; lexical backend is the LIKE fallback");
+      return;
+    }
     const cells = Array.from({ length: 150 }, (_, i) =>
       cell(i, `Observation ${i} about telemetry downlink`, `body text ${i} `.repeat(40)));
     for (const c of cells) store.put(c);
