@@ -67,6 +67,16 @@ test("secret cells, credential text, personal data and localOnly cells are not s
   assert.equal(shareDecision(make("aaaaaaaa-0000-0000-0000-000000000014")).share, true, "default-private project memory is shared");
 });
 
+test("per-graph health and eval snapshots are withheld; other derived and ordinary cells are still shared", () => {
+  for (const key of ["drv_memory_health_e03fd4008b06d00f7a2ad963", "drv_eval_run_3a8d1a2c0cd73dd84512851c"]) {
+    const decision = shareDecision(make(key, { kind: "obs", title: "Memory health: 0/22/155" }));
+    assert.equal(decision.share, false, key);
+    assert.match(decision.reason ?? "", /snapshot/, key);
+  }
+  assert.equal(shareDecision(make("drv_witness_program_tripped_1")).share, true, "only graph snapshots are withheld");
+  assert.equal(shareDecision(make("aaaaaaaa-0000-0000-0000-000000000015")).share, true);
+});
+
 function rng(seed: number) {
   let s = seed >>> 0;
   return () => ((s = (Math.imul(s ^ (s >>> 15), 2246822507) + 0x9e3779b9) >>> 0) / 2 ** 32);

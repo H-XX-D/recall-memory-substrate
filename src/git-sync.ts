@@ -18,6 +18,7 @@ import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync, chmodSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
+import { isGraphSnapshot } from "./consolidate.js";
 import { screenFindings } from "./firewall.js";
 import type { Cell, Edge, Scores, Store, WriteProposal } from "./types.js";
 
@@ -94,6 +95,9 @@ export function fromShared(shared: SharedCell, local: Cell | undefined, project:
 export function shareDecision(cell: Cell): { share: boolean; reason?: string } {
   if (cell.policy.sensitivity === "secret") return { share: false, reason: "sensitivity secret" };
   if (cell.props?.localOnly === true) return { share: false, reason: "props.localOnly" };
+  // Memory-health and eval-run snapshots describe the graph and machine that
+  // computed them, not the project, so each clone keeps its own.
+  if (isGraphSnapshot(cell)) return { share: false, reason: "per-graph health or eval snapshot" };
   const probe: WriteProposal = {
     kind: cell.kind,
     title: cell.title,
@@ -272,11 +276,17 @@ export interface MergeSummary {
   imported: number;
   updated: number;
   unchanged: number;
+  /** Incoming cells that are never shared (snapshots an older Recall published). */
+  skipped: number;
 }
 
 export function mergeIntoStore(store: Store, remote: SharedCell[], project: string): MergeSummary {
-  const summary: MergeSummary = { imported: 0, updated: 0, unchanged: 0 };
+  const summary: MergeSummary = { imported: 0, updated: 0, unchanged: 0, skipped: 0 };
   for (const incoming of remote) {
+    if (isGraphSnapshot(incoming)) {
+      summary.skipped += 1;
+      continue;
+    }
     const local = store.get(incoming.key);
     if (!local) {
       store.put(fromShared(incoming, undefined, project));
@@ -321,12 +331,12 @@ export function gitPull(store: Store, opts: SyncOptions): PullReport {
   if (fetch.status !== 0) {
     const err = (fetch.stderr || "").toLowerCase();
     if (err.includes("couldn't find remote ref") || err.includes("could not find remote ref")) {
-      return { remote, remoteHasMemory: false, remoteTip: null, imported: 0, updated: 0, unchanged: 0 };
+      return { remote, remoteHasMemory: false, remoteTip: null, imported: 0, updated: 0, unchanged: 0, skipped: 0 };
     }
     throw new GitSyncError(`git fetch ${remote} failed: ${fetch.stderr.trim()}`);
   }
   const remoteTip = revParse(opts.repo, tracking);
-  if (!remoteTip) return { remote, remoteHasMemory: false, remoteTip: null, imported: 0, updated: 0, unchanged: 0 };
+  if (!remoteTip) return { remote, remoteHasMemory: false, remoteTip: null, imported: 0, updated: 0, unchanged: 0, skipped: 0 };
   const summary = mergeIntoStore(store, readSharedCells(opts.repo, remoteTip), opts.project);
   return { remote, remoteHasMemory: true, remoteTip, ...summary };
 }

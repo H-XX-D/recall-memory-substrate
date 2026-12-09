@@ -119,7 +119,10 @@ lineage, provenance, stated confidence and status. Scores each machine
 recomputes (effective confidence, currency, salience) and the local project
 slug stay local. Never shared: cells with `sensitivity: "secret"`, cells whose
 text looks like a credential or personal data (the same screen the write gate
-uses), and cells with `props.localOnly: true`. Edges that point at a withheld
+uses), cells with `props.localOnly: true`, and memory-health and eval-run
+snapshots (`drv_memory_health_*`, `drv_eval_run_*`), which each clone computes
+for itself; snapshots already on the ref are skipped on pull and dropped from
+it on the next push. Edges that point at a withheld
 cell are dropped from the shared copy. A cell a clone withholds is never
 overwritten by a teammate's version.
 

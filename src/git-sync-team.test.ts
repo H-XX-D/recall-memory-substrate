@@ -16,7 +16,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "./cli.js";
-import { MEMORY_REF, exportFiles } from "./git-sync.js";
+import { MEMORY_REF, exportFiles, toShared } from "./git-sync.js";
+import { buildCell } from "./build.js";
 import { handleMcpRequest } from "./mcp-server.js";
 import { ensureProjectForCwd, listProjects } from "./routing.js";
 import { SqliteStore } from "./store.js";
@@ -349,6 +350,66 @@ test("every write from any session, worktree or MCP server reaches the remote on
     for (const title of ["From the main folder", "From worktree A", "From a subfolder of worktree B", "From an MCP server in worktree A"]) {
       assert.ok(text.includes(title), `missing on the remote: ${title}`);
     }
+  } finally {
+    t.cleanup();
+  }
+});
+
+// ---------- graph snapshots ----------
+
+/** Publish files to the remote's memory ref the way an older Recall did. */
+function publishRaw(remote: string, files: Record<string, string>) {
+  const tip = git(remote, "rev-parse", MEMORY_REF);
+  const index = join(remote, "recall-test-index");
+  const env = { ...process.env, GIT_INDEX_FILE: index, GIT_CONFIG_NOSYSTEM: "1" };
+  const run = (args: string[], input?: string) => {
+    const r = spawnSync("git", args, { cwd: remote, encoding: "utf8", env, input });
+    if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  run(["read-tree", tip]);
+  for (const [path, content] of Object.entries(files)) {
+    const blob = run(["hash-object", "-w", "--stdin"], content);
+    run(["update-index", "--add", "--cacheinfo", `100644,${blob},${path}`]);
+  }
+  const tree = run(["write-tree"]);
+  const commit = run(["-c", "user.name=Old", "-c", "user.email=old@test.invalid", "commit-tree", tree, "-p", tip, "-m", "older recall"]);
+  run(["update-ref", MEMORY_REF, commit]);
+  rmSync(index, { force: true });
+}
+
+test("health and eval snapshots are not shared: ones already on the remote are not imported and leave the ref on the next push", () => {
+  const t = team();
+  try {
+    const ana = t.member("ana");
+    ana.run(["git", "init"]);
+    ana.admit({ title: "Ordinary project fact" });
+    // This clone's own snapshot, as the operator writes it.
+    const own = buildCell({ kind: "obs", title: "Memory health: 0/1/2 (pressured/stale/conflicts)", body: "snapshot", confidence: 0.9 }, { key: "drv_memory_health_aaaaaaaaaaaaaaaaaaaaaaaa", now: "2026-12-09T00:00:00.000Z" });
+    ana.withStore(s => s.put(own));
+    assert.equal(ana.run(["git", "push"]).json.pushed, true);
+    assert.ok(![...remoteFiles(t.remote).keys()].some(f => f.includes("drv_")), "a new push published a snapshot");
+
+    // An older Recall published snapshots before this rule existed.
+    const old = buildCell({ kind: "ver", title: "Eval recall-default: passed (score 1)", body: "snapshot", confidence: 0.9 }, { key: "drv_eval_run_bbbbbbbbbbbbbbbbbbbbbbbb", now: "2026-12-09T00:00:00.000Z" });
+    publishRaw(t.remote, {
+      [`cells/dr/${own.key}.json`]: JSON.stringify(toShared(own), null, 2) + "\n",
+      [`cells/dr/${old.key}.json`]: JSON.stringify(toShared(old), null, 2) + "\n",
+    });
+    assert.equal([...remoteFiles(t.remote).keys()].filter(f => f.includes("drv_")).length, 2);
+
+    const cy = t.member("cy");
+    assert.equal(cy.run(["git", "auto"]).json.joined, true);
+    assert.deepEqual(cy.titles(), ["Ordinary project fact"], "a published snapshot was imported");
+
+    const push = ana.run(["git", "push"]);
+    assert.equal(push.code, 0, push.stdout + push.stderr);
+    assert.equal(push.json.pushed, true);
+    const after = [...remoteFiles(t.remote).keys()];
+    assert.ok(!after.some(f => f.includes("drv_")), `snapshots still on the ref: ${after.join(", ")}`);
+    assert.match(remoteText(t.remote), /Ordinary project fact/);
+    assert.ok(ana.withStore(s => s.get(own.key)), "the clone's own snapshot was removed locally");
+    assert.equal(ana.withStore(s => s.get(old.key)), undefined, "another clone's snapshot was imported");
   } finally {
     t.cleanup();
   }

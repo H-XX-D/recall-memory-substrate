@@ -69,10 +69,15 @@ runs first with the same arguments, and if it fails the push stops as before.
 What travels: authored content (title, body, kind, tags, edges, status,
 provenance, stated confidence). What stays on your machine: cells marked
 `sensitivity: "secret"`, text that looks like a credential or personal data,
-cells with `props.localOnly: true`, and locally computed scores, hyperedges,
-DAG overlays, semantic vectors and run ledgers. Anything in the first group is
+cells with `props.localOnly: true`, memory-health and eval-run snapshots
+(each clone computes its own), and locally computed scores, hyperedges, DAG
+overlays, semantic vectors and run ledgers. Anything in the first group is
 lost if you delete the local graph; everything shared comes back with `recall
 git pull`.
+
+Snapshots that an older Recall published are skipped on pull and dropped from
+the ref by the next `recall git push`. They stay in the ref's history, which
+is never rewritten.
 
 Set `RECALL_GIT_SYNC_AUTO=0` to turn off the session-start sync.
 
