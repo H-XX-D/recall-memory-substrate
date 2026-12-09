@@ -25,7 +25,7 @@ test("MCP drains large responses and following results before exiting on stdin E
       cwd: directory, env: { ...process.env, RECALL_HOME: join(directory, "home") }, encoding: "utf8", timeout: 30_000,
       maxBuffer: 4 * 1024 * 1024, input: requests.map(request => JSON.stringify(request)).join("\n") + "\n",
     });
-    assert.equal(result.status, 0, result.stderr || result.error?.message);
+    assert.equal(result.status, 0, result.stderr || (result.error?.message ?? ""));
     const lines = result.stdout.trim().split("\n");
     assert.equal(lines.length, 2, `Both responses must drain; received ${result.stdout.length} bytes`);
     const [first, second] = lines.map(line => JSON.parse(line));

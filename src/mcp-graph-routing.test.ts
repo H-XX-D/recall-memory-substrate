@@ -35,7 +35,7 @@ function fixture() {
     dir, home, registry, paths, env, launchArgs,
     run(requests: unknown[], args: string[] = [], overrides: NodeJS.ProcessEnv = {}) {
       const r = spawnSync(process.execPath, [...launchArgs, ...args], { cwd: dir, env: { ...env, ...overrides }, input: requests.map(r => JSON.stringify(r)).join("\n") + "\n", encoding: "utf8", timeout: 30000 });
-      assert.equal(r.status, 0, r.stderr || r.error?.message);
+      assert.equal(r.status, 0, r.stderr || (r.error?.message ?? ""));
       return r.stdout.trim().split("\n").map(line => JSON.parse(line));
     },
     read(graph: string) { return new SqliteStore(paths[graph]!); },

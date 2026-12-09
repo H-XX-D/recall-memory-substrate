@@ -26,7 +26,7 @@ function fixture(path = ":memory:"): SqliteStore {
 function health(store: SqliteStore, args: Record<string, unknown> = {}): any {
   const response = handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "recall_health", arguments: args } }, store);
   const result = response?.result as { content: { text: string }[]; isError?: boolean };
-  assert.ok(!result.isError, result.content[0]?.text);
+  assert.ok(!result.isError, result.content[0]?.text ?? "");
   return JSON.parse(result.content[0]!.text);
 }
 
